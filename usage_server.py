@@ -14,6 +14,38 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
+SERIALIZE_MARGIN_POINTS = 5
+
+
+def validate_limits(limits):
+    if not isinstance(limits, dict) or not (limits.keys() & {"remaining_floor", "deadline"}):
+        raise ValueError("limits requires remaining_floor or deadline")
+    if limits.keys() - {"remaining_floor", "deadline", "window_reset"}:
+        raise ValueError("unknown limits field")
+    if "window_reset" in limits and "remaining_floor" not in limits:
+        raise ValueError("window_reset requires remaining_floor")
+    for field, value in limits.items():
+        if type(value) is not int:
+            raise ValueError(f"{field} must be an integer")
+        if field == "remaining_floor":
+            if not 0 <= value <= 100:
+                raise ValueError("remaining_floor must be between 0 and 100")
+        elif not 0 < value < 2**63:
+            raise ValueError(f"{field} must be a positive Unix timestamp in seconds")
+
+
+def time_boundary(limits):
+    now = time.time()
+    for field, reason in (("deadline", "deadline"), ("window_reset", "window_changed")):
+        if field in limits and now >= limits[field]:
+            return reason
+    return None
+
+
+def near_floor(limits, remaining):
+    return "remaining_floor" in limits and remaining <= limits["remaining_floor"] + SERIALIZE_MARGIN_POINTS
+
+
 def utc(epoch):
     return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="milliseconds")
 
@@ -71,11 +103,7 @@ class Codex:
 
 
 class Monitor:
-    def __init__(self, cache_seconds, history, stop_at=20, serialize_at=25):
-        if not 0 <= stop_at < serialize_at <= 100:
-            raise ValueError("Expected 0 <= stop_at < serialize_at <= 100")
-        self.stop_at = stop_at
-        self.serialize_at = serialize_at
+    def __init__(self, cache_seconds, history):
         self.cache_seconds = cache_seconds
         self.history = history
         self.codex = Codex()
@@ -83,6 +111,7 @@ class Monitor:
         self.snapshot = None
         self.account = None
         self.reuse_until = self.retry_after = 0
+        self.recheck_after_drain = set()
         self.reads = 0
         with closing(sqlite3.connect(history)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS samples "
@@ -93,6 +122,8 @@ class Monitor:
             db.execute("CREATE TABLE IF NOT EXISTS batches "
                        "(session TEXT, batch TEXT, account TEXT NOT NULL, started_at REAL NOT NULL, "
                        "exclusive INTEGER NOT NULL, finished_at REAL, PRIMARY KEY(session,batch))")
+            if "task_limits" not in {row[1] for row in db.execute("PRAGMA table_info(batches)")}:
+                db.execute("ALTER TABLE batches ADD COLUMN task_limits TEXT")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_active_per_session "
                        "ON batches(account,session) WHERE finished_at IS NULL")
 
@@ -172,7 +203,7 @@ class Monitor:
                     active = db.execute("SELECT session,batch,started_at,exclusive FROM batches "
                                         "WHERE account=? AND finished_at IS NULL ORDER BY started_at",
                                         (self.account,)).fetchall()
-                return {**usage, "stop_at": self.stop_at, "serialize_at": self.serialize_at,
+                return {**usage, "serialize_margin_points": SERIALIZE_MARGIN_POINTS, "cache_seconds": self.cache_seconds,
                         "active": [{"session": s, "batch": b, "started_at": utc(t), "exclusive": bool(x)}
                                    for s, b, t, x in active]}
             if path == "/sessions":
@@ -187,49 +218,93 @@ class Monitor:
             return {"samples": [{"at": utc(at), "weekly_used_percent": used, "resets_at": reset}
                                 for at, used, reset in rows]}
 
-    def coordinate(self, path, session, batch):
+    def complete(self, session, batch):
+        # A known holder can always finish, even when the provider is offline.
+        with closing(sqlite3.connect(self.history)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT account,exclusive,finished_at,task_limits FROM batches "
+                             "WHERE session=? AND batch=?", (session, batch)).fetchone()
+            if row is None:
+                return {"decision": "unknown", "reason": "no_such_batch"}
+            account, exclusive, finished_at, saved = row
+            if finished_at is None:
+                db.execute("UPDATE batches SET finished_at=? WHERE session=? AND batch=?",
+                           (time.time(), session, batch))
+                remaining = self.snapshot[0]["weekly_remaining_percent"] if self.snapshot else 0
+                if exclusive or near_floor(json.loads(saved or "{}"), remaining):
+                    self.reuse_until = 0
+                if account in self.recheck_after_drain and not db.execute(
+                    "SELECT 1 FROM batches WHERE account=? AND finished_at IS NULL LIMIT 1", (account,)
+                ).fetchone():
+                    self.recheck_after_drain.discard(account)
+                    self.reuse_until = 0
+        return {"decision": "complete"}
+
+    def expired(self, session, batch, limits, reason):
+        with closing(sqlite3.connect(self.history)) as db:
+            row = db.execute("SELECT finished_at FROM batches WHERE session=? AND batch=?", (session, batch)).fetchone()
+        if row and row[0] is not None:
+            return {"limits": limits, "decision": "finished", "reason": "finished_batch"}
+        return {"limits": limits, "decision": "stop", "reason": reason, "already_active": row is not None}
+
+    def coordinate(self, path, session, batch, limits=None):
         with self.lock:
             if path == "/complete":
-                # Finishing known work is safe even while the quota provider is offline.
-                with closing(sqlite3.connect(self.history)) as db, db:
-                    row = db.execute("SELECT exclusive,finished_at FROM batches WHERE session=? AND batch=?",
-                                     (session, batch)).fetchone()
-                    if row is None:
-                        return {"decision": "unknown", "reason": "no_such_batch"}
-                    if row[1] is None:
-                        db.execute("UPDATE batches SET finished_at=? WHERE session=? AND batch=?",
-                                   (time.time(), session, batch))
-                        last = self.snapshot[0] if self.snapshot else {}
-                        if row[0] or last.get("weekly_remaining_percent", 0) <= self.serialize_at:
-                            self.reuse_until = 0
-                return {"decision": "complete"}
+                return self.complete(session, batch)
 
-            self.refresh()
+            validate_limits(limits)
+            reason = time_boundary(limits)
+            if reason:
+                return self.expired(session, batch, limits, reason)
+            try:
+                self.refresh()
+            except Exception:
+                reason = time_boundary(limits)
+                if reason:
+                    return self.expired(session, batch, limits, reason)
+                raise
             usage = self.snapshot[0]
             remaining = usage["weekly_remaining_percent"]
             if not self.account or type(remaining) is not int or not 0 <= remaining <= 100:
                 raise RuntimeError("account or weekly percentage unavailable")
-            info = {"weekly_remaining_percent": remaining, "fetched_at": usage["fetched_at"],
-                    "stop_at": self.stop_at, "serialize_at": self.serialize_at}
+            info = {"weekly_remaining_percent": remaining, "fetched_at": usage["fetched_at"], "limits": limits}
+            encoded = json.dumps(limits, sort_keys=True, separators=(",", ":"))
             with closing(sqlite3.connect(self.history)) as db, db:
                 db.execute("BEGIN IMMEDIATE")
-                existing = db.execute("SELECT account,exclusive,finished_at FROM batches "
+                existing = db.execute("SELECT account,exclusive,finished_at,task_limits FROM batches "
                                       "WHERE session=? AND batch=?", (session, batch)).fetchone()
                 if existing and (existing[2] is not None or existing[0] != self.account):
                     return {**info, "decision": "finished" if existing[2] is not None else "stop",
                             "reason": "finished_batch" if existing[2] is not None else "account_changed"}
-                if remaining <= self.stop_at or usage["ordinary_usage_allowed"] is not True:
-                    return {**info, "decision": "stop", "reason": "weekly_floor" if remaining <= self.stop_at
-                            else "ordinary_usage_unavailable", "already_active": existing is not None}
+                reason = time_boundary(limits)
+                if not reason and existing and existing[3] != encoded:
+                    reason = "limits_changed"
+                if not reason and "window_reset" in limits:
+                    observed_reset = usage["resets_at"]
+                    if type(observed_reset) is not int:
+                        raise RuntimeError("weekly reset unavailable")
+                    # Small timestamp adjustments can refer to the very same window.
+                    if abs(limits["window_reset"] - observed_reset) > 60:
+                        reason = "window_changed"
+                if not reason and remaining <= limits.get("remaining_floor", -1):
+                    reason = "weekly_floor"
+                if not reason and usage["ordinary_usage_allowed"] is not True:
+                    reason = "ordinary_usage_unavailable"
+                if reason:
+                    return {**info, "decision": "stop", "reason": reason, "already_active": existing is not None}
                 if existing:
                     return {**info, "decision": "grant", "exclusive": bool(existing[1]), "replayed": True}
-                exclusive = remaining <= self.serialize_at
-                active = db.execute("SELECT session,exclusive FROM batches "
+                exclusive = near_floor(limits, remaining)
+                active = db.execute("SELECT session,exclusive,task_limits FROM batches "
                                     "WHERE account=? AND finished_at IS NULL", (self.account,)).fetchall()
-                if active and (exclusive or any(x or s == session for s, x in active)):
+                holder_near_floor = any(x or near_floor(json.loads(saved or "{}"), remaining) for _, x, saved in active)
+                if active and (exclusive or holder_near_floor):
+                    self.recheck_after_drain.add(self.account)
                     return {**info, "decision": "wait", "reason": "batch_in_progress", "retry_after_seconds": 5}
-                db.execute("INSERT INTO batches(session,batch,account,started_at,exclusive) VALUES (?,?,?,?,?)",
-                           (session, batch, self.account, time.time(), exclusive))
+                if any(s == session for s, _, _ in active):
+                    return {**info, "decision": "wait", "reason": "batch_in_progress", "retry_after_seconds": 5}
+                db.execute("INSERT INTO batches(session,batch,account,started_at,exclusive,task_limits) VALUES (?,?,?,?,?,?)",
+                           (session, batch, self.account, time.time(), exclusive, encoded))
                 return {**info, "decision": "grant", "exclusive": exclusive, "replayed": False}
 
 
@@ -270,15 +345,19 @@ class Handler(BaseHTTPRequestHandler):
             if not 1 <= size <= 2048:
                 raise ValueError()
             data = json.loads(self.rfile.read(size))
-            if not isinstance(data, dict) or set(data) != {"session", "batch"}:
-                raise ValueError()
-            if any(not isinstance(v, str) or not v.strip() or len(v) > 128 for v in data.values()):
-                raise ValueError()
-        except (ValueError, UnicodeError):
-            self.reply(400, {"error": "expected nonempty session and batch strings (max 128 chars)"})
+            if not isinstance(data, dict) or data.keys() - {"session", "batch", "limits"}:
+                raise ValueError("expected a session, a batch, and task limits for /acquire")
+            for key in ("session", "batch"):
+                value = data.get(key)
+                if not isinstance(value, str) or not value.strip() or len(value) > 128:
+                    raise ValueError(f"{key} must be a nonempty string (max 128 chars)")
+            if self.path == "/acquire":
+                validate_limits(data.get("limits"))
+        except (ValueError, UnicodeError) as error:
+            self.reply(400, {"error": str(error) or "invalid request"})
             return
         try:
-            body = self.server.monitor.coordinate(self.path, data["session"], data["batch"])
+            body = self.server.monitor.coordinate(self.path, data["session"], data["batch"], data.get("limits"))
         except Exception as error:
             print(f"Coordination failed: {type(error).__name__}", file=sys.stderr, flush=True)
             self.reply(503, {"error": "coordination unavailable"})
@@ -307,11 +386,9 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=48761)
     parser.add_argument("--cache-seconds", type=int, default=15, choices=range(1, 3601), metavar="1..3600")
     parser.add_argument("--history", type=Path, required=True)
-    parser.add_argument("--stop-at", type=int, default=20, help="stop at or below this remaining percentage")
-    parser.add_argument("--serialize-at", type=int, default=25, help="allow one small batch at or below this percentage")
     args = parser.parse_args()
     with Server(("127.0.0.1", args.port), Handler) as server:
-        server.monitor = Monitor(args.cache_seconds, args.history, args.stop_at, args.serialize_at)
+        server.monitor = Monitor(args.cache_seconds, args.history)
         try:
             server.serve_forever()
         finally:

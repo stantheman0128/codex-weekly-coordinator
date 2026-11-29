@@ -10,6 +10,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 
 sys.dont_write_bytecode = True
@@ -65,15 +66,20 @@ class CoordinationTest(unittest.TestCase):
         self.codex.remaining = remaining
         self.monitor.reuse_until = 0
 
-    def post(self, path, session, batch):
+    def post(self, path, session, batch, limits=None):
+        body = {"session": session, "batch": batch}
+        if limits is not None:
+            body["limits"] = limits
         with closing(http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=15)) as c:
-            c.request("POST", path, body=json.dumps({"session": session, "batch": batch}),
+            c.request("POST", path, body=json.dumps(body),
                       headers={"Content-Type": "application/json"})
             response = c.getresponse()
             return response.status, json.loads(response.read())
 
-    def decision(self, path, client):
-        status, response = self.post(path, *client)
+    def decision(self, path, client, limits=None):
+        if path == "/acquire" and limits is None:
+            limits = {"remaining_floor": 20}
+        status, response = self.post(path, *client, limits)
         self.assertEqual(status, 200, response)
         return response["decision"]
 
@@ -147,9 +153,89 @@ class CoordinationTest(unittest.TestCase):
         self.assertEqual(self.decision("/acquire", first), "grant")
         self.codex.fail = True
         self.monitor.reuse_until = 0
-        self.assertEqual(self.post("/acquire", *second)[0], 503)
+        self.assertEqual(self.post("/acquire", *second, {"remaining_floor": 20})[0], 503)
         self.assertEqual(self.decision("/complete", first), "complete")
-        self.assertEqual(self.post("/acquire", *second)[0], 503)
+        self.assertEqual(self.post("/acquire", *second, {"remaining_floor": 20})[0], 503)
+        status, response = self.post("/acquire", *second, {"deadline": int(time.time())})
+        self.assertEqual((status, response["decision"], response["reason"]), (200, "stop", "deadline"))
+
+    def test_different_remaining_floors_at_same_quota(self):
+        self.publish(18)
+        high, low, deadline_only = self.clients(3)
+        self.assertEqual(self.decision("/acquire", high, {"remaining_floor": 30}), "stop")
+        self.assertEqual(self.decision("/acquire", low, {"remaining_floor": 5}), "grant")
+        deadline = int(time.time()) + 3600
+        self.assertEqual(self.decision("/acquire", deadline_only, {"deadline": deadline}), "grant")
+
+    def test_floor_selects_five_point_serialization_band(self):
+        floor = {"remaining_floor": 60}
+        first, second = self.clients(2)
+        self.publish(66)
+        self.assertEqual(self.decision("/acquire", first, floor), "grant")
+        self.assertEqual(self.decision("/acquire", second, floor), "grant")
+        self.decision("/complete", first)
+        self.decision("/complete", second)
+        first, second = ("a", "new-1"), ("b", "new-2")
+        self.publish(65)
+        self.assertEqual(self.decision("/acquire", first, floor), "grant")
+        self.assertEqual(self.decision("/acquire", second, {"remaining_floor": 5}), "wait")
+        self.decision("/complete", first)
+        self.assertEqual(self.decision("/acquire", second, {"remaining_floor": 5}), "grant")
+
+    def test_active_task_enters_its_band_while_another_task_requests_work(self):
+        first, second = self.clients(2)
+        self.publish(88)
+        self.assertEqual(self.decision("/acquire", first, {"remaining_floor": 80}), "grant")
+        self.publish(85)
+        self.assertEqual(self.decision("/acquire", second, {"remaining_floor": 7}), "wait")
+        self.decision("/complete", first)
+        self.assertEqual(self.decision("/acquire", second, {"remaining_floor": 7}), "grant")
+
+    def test_deadline_and_floor_each_stop_a_batch(self):
+        self.publish(80)
+        first, second, third = self.clients(3)
+        now = int(time.time())
+        self.assertEqual(self.decision("/acquire", first, {"remaining_floor": 7, "deadline": now}), "stop")
+        self.assertEqual(self.decision("/acquire", second, {"remaining_floor": 80, "deadline": now + 3600}), "stop")
+        self.assertEqual(self.decision("/acquire", third, {"deadline": now + 3600}), "grant")
+
+    def test_replay_retains_original_limits_and_checks_deadline(self):
+        client = ("deadline-session", "original-batch")
+        deadline = int(time.time()) + 3600
+        limits = {"deadline": deadline, "remaining_floor": 10}
+        self.assertEqual(self.decision("/acquire", client, limits), "grant")
+        self.stop()
+        self.start()
+        status, response = self.post("/acquire", *client, {"deadline": deadline + 3600, "remaining_floor": 10})
+        self.assertEqual((status, response["decision"], response["reason"]), (200, "stop", "limits_changed"))
+        # Replaying a committed grant after its deadline must not authorize new work.
+        with patch("usage_server.time.time", return_value=deadline):
+            self.assertEqual(self.decision("/acquire", client, limits), "stop")
+        self.assertEqual(self.decision("/complete", client), "complete")
+
+    def test_fixed_relative_floor_and_window_rollover(self):
+        baseline = 72
+        allowed_points = 7
+        limits = {"remaining_floor": baseline - allowed_points, "window_reset": self.codex.reset}
+        self.publish(baseline)
+        first, second, third = self.clients(3)
+        self.assertEqual(self.decision("/acquire", first, limits), "grant")
+        self.decision("/complete", first)
+        self.publish(65)
+        self.assertEqual(self.decision("/acquire", second, limits), "stop")
+        self.codex.reset += 7 * 24 * 3600
+        self.publish(100)
+        status, response = self.post("/acquire", *third, limits)
+        self.assertEqual((status, response["decision"], response["reason"]), (200, "stop", "window_changed"))
+
+    def test_missing_or_malformed_limits_never_open_batch(self):
+        client = ("example", "batch")
+        for limits in (None, {}, {"window_reset": self.codex.reset}, {"remaining_floor": True},
+                       {"remaining_floor": 101}, {"remaining_floor": -1}, {"remaining_floor": 2.5}):
+            with self.subTest(limits=limits):
+                status, response = self.post("/acquire", *client, limits)
+                self.assertTrue(400 <= status < 500, (status, response))
+        self.assertEqual(self.decision("/acquire", client, {"remaining_floor": 10}), "grant")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # Codex Weekly Coordinator
 
-A Windows loopback service lets cooperating Codex sessions share a weekly quota reading and request permission before starting a batch. The default rule keeps sessions parallel above 25% remaining, admits one small batch at a time from 25% down to just above 20%, and stops admitting work at 20% or below.
+A Windows loopback service lets Codex sessions share an account quota reading and request permission before starting a batch. The user gives each task its own weekly allowance, remaining-percentage floor, deadline, or a combination. A session within five percentage points of its floor requests one exclusive small batch.
 
 ## Install on Windows
 
@@ -20,21 +20,27 @@ The starter returns the current coordination status. Sessions on this machine re
 Add the following to the user's global Codex instructions (normally `~/.codex/AGENTS.md`). For example: 「幫我逐項修好測試，做到 weekly 剩 20% 就停。」
 
 ```markdown
-When the user asks to work until Codex weekly quota has 20% remaining, coordinate
-through http://127.0.0.1:48761. Finish earlier when the task is complete.
+When the user gives a weekly quota or work deadline, coordinate the task through
+http://127.0.0.1:48761. Finish earlier when the task is complete.
 If the service is offline, run the following in PowerShell and retry:
 `& "$env:LOCALAPPDATA/CodexWeeklyCoordinator/start-coordinator.ps1"`.
 
 Before each bounded, independently finishable batch, POST JSON to `/acquire`
 at the same base URL (Content-Type: application/json), with `session` set to this
-thread's stable ID and `batch` to a new UUID. Keep this pair across retries.
-Check that `stop_at` matches 20. Only a `grant` permits work.
+thread's stable ID and `batch` to a new UUID. Include a `limits` object:
+`remaining_floor` for a requested remaining percentage, `deadline` for an absolute
+Unix timestamp in seconds, or both. For "use at most N percentage points", read
+`/usage` once, set the floor to max(0, initial remaining minus N), and set
+`window_reset` to that snapshot's `resets_at`. Record those values once per task;
+reuse them across batches and restarts. Resolve deadlines in the user's timezone.
+Keep the same IDs and limits across retries. Only a `grant` permits work.
 For `wait`, wait `retry_after_seconds` and retry the same batch; for `stop`,
-end the quota-bound work. For `finished`, this batch is already done.
+wrap up without starting more work. Size batches to leave time for wrapping up.
+For `finished`, this batch is already done.
 On an unavailable response, pause new work and retry. A replayed grant refers
 to the same batch; check its state before executing it again. When the work
 and its child tasks have finished, or an unused grant is abandoned, POST the same
-JSON to `/complete` and verify the `complete` decision.
+session and batch IDs to `/complete` (omit limits) and verify the `complete` decision.
 ```
 
 For a PowerShell request example, decision meanings and recovery of an interrupted batch, see the [batch guide in Traditional Chinese](批次協調.md).
@@ -43,7 +49,7 @@ For a PowerShell request example, decision meanings and recovery of an interrupt
 
 - `GET /usage` reads the signed-in account's seven-day window through Codex App Server. Clients share a 15-second cache. Completing an exclusive batch invalidates that cache so the next decision refreshes the account reading.
 - `GET /sessions` reports local token counters for sessions associated with the account and updated in the last 24 hours. `GET /history` shows quota samples actually collected in the last 24 hours.
-- `GET /coordination` returns the snapshot, thresholds and active batches. Grants and completions survive a restart in `%LOCALAPPDATA%\CodexWeeklyCoordinator\usage-history.sqlite`. All clients on the machine use the same file through the loopback service. Codex contacts its provider for the quota reading; the coordinator keeps its database on the local machine.
+- `GET /coordination` returns the snapshot, cache duration, serialization margin and active batches. Grants and completions survive a restart in `%LOCALAPPDATA%\CodexWeeklyCoordinator\usage-history.sqlite`. Codex contacts its provider for quota readings. Local history and grants are stored on this machine.
 
 The stop rule controls new batches from participating sessions. Work already dispatched, other devices, and delayed provider accounting can take the account below the target. Small batches near the floor reduce that risk. The API reports the account's weekly percentage as a whole number. Local token counts help compare sessions and cannot identify exactly what share of that percentage each consumed.
 
