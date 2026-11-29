@@ -47,7 +47,7 @@ For a PowerShell request example, decision meanings and recovery of an interrupt
 
 ## What gets measured
 
-- `GET /usage` reads the signed-in account's seven-day window through Codex App Server. Clients share a 15-second cache. Completing an exclusive batch invalidates that cache so the next decision refreshes the account reading.
+- `GET /usage` reads the signed-in account's seven-day window on demand. Clients share a one-second cache and concurrent reads share a refresh. After a failed refresh the service waits at least 15 seconds before retrying the provider. Completing an exclusive batch invalidates the cache so the next decision refreshes the account reading.
 - `GET /sessions` reports local token counters for sessions associated with the account and updated in the last 24 hours. `GET /history` shows quota samples actually collected in the last 24 hours.
 - `GET /coordination` returns the snapshot, cache duration, serialization margin and active batches. Grants and completions survive a restart in `%LOCALAPPDATA%\CodexWeeklyCoordinator\usage-history.sqlite`. Codex contacts its provider for quota readings. Local history and grants are stored on this machine.
 

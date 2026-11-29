@@ -187,7 +187,7 @@ class Monitor:
                 ttl = min(ttl, max(0, weekly["resetsAt"] - now_wall))
             self.reuse_until = time.monotonic() + ttl
         except Exception:
-            self.retry_after = time.monotonic() + self.cache_seconds
+            self.retry_after = time.monotonic() + max(15, self.cache_seconds)
             raise
 
     def read(self, path):
@@ -298,11 +298,12 @@ class Monitor:
                 active = db.execute("SELECT session,exclusive,task_limits FROM batches "
                                     "WHERE account=? AND finished_at IS NULL", (self.account,)).fetchall()
                 holder_near_floor = any(x or near_floor(json.loads(saved or "{}"), remaining) for _, x, saved in active)
-                if active and (exclusive or holder_near_floor):
+                drain = bool(active) and (exclusive or holder_near_floor)
+                if drain:
                     self.recheck_after_drain.add(self.account)
-                    return {**info, "decision": "wait", "reason": "batch_in_progress", "retry_after_seconds": 5}
-                if any(s == session for s, _, _ in active):
-                    return {**info, "decision": "wait", "reason": "batch_in_progress", "retry_after_seconds": 5}
+                if drain or any(s == session for s, _, _ in active):
+                    return {**info, "decision": "wait", "reason": "batch_in_progress",
+                            "retry_after_seconds": min(5, self.cache_seconds)}
                 db.execute("INSERT INTO batches(session,batch,account,started_at,exclusive,task_limits) VALUES (?,?,?,?,?,?)",
                            (session, batch, self.account, time.time(), exclusive, encoded))
                 return {**info, "decision": "grant", "exclusive": exclusive, "replayed": False}
@@ -384,7 +385,7 @@ class Server(ThreadingHTTPServer):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=48761)
-    parser.add_argument("--cache-seconds", type=int, default=15, choices=range(1, 3601), metavar="1..3600")
+    parser.add_argument("--cache-seconds", type=int, default=1, choices=range(1, 3601), metavar="1..3600")
     parser.add_argument("--history", type=Path, required=True)
     args = parser.parse_args()
     with Server(("127.0.0.1", args.port), Handler) as server:
