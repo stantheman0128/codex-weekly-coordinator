@@ -1,5 +1,6 @@
 """Local Codex quota monitor and cooperative batch coordinator."""
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -8,13 +9,59 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from uuid import UUID
+from xml.etree import ElementTree
 
 
 SERIALIZE_MARGIN_POINTS = 5
+
+
+def boot_identity():
+    """Return the Windows installation hash and latest full kernel boot time in UTC microseconds."""
+    if os.name != "nt":
+        return None
+    import winreg
+
+    provider = "Microsoft-Windows-Kernel-Boot"
+    query = f"*[System[Provider[@Name='{provider}'] and EventID=27] and EventData[Data[@Name='BootType']='0']]"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography",
+                            access=winreg.KEY_QUERY_VALUE | winreg.KEY_WOW64_64KEY) as key:
+            raw_guid, kind = winreg.QueryValueEx(key, "MachineGuid")
+        if kind != winreg.REG_SZ:
+            return None
+        machine = UUID(raw_guid)
+        if not machine.int:
+            return None
+        utility = Path(os.environ["SystemRoot"]) / "System32" / "wevtutil.exe"
+        result = subprocess.run([str(utility), "qe", "System", f"/q:{query}", "/rd:true", "/c:1",
+                                 "/f:xml", "/uni:true"], capture_output=True, check=True, timeout=8,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+        event = ElementTree.fromstring(result.stdout.decode("utf-16-le").lstrip("\ufeff"))
+        ns = {"": "http://schemas.microsoft.com/win/2004/08/events/event"}
+        source = event.find("System/Provider", ns)
+        stamp = event.find("System/TimeCreated", ns)
+        types = event.findall("EventData/Data[@Name='BootType']", ns)
+        if (source is None or source.get("Name") != provider or stamp is None
+                or event.findtext("System/EventID", namespaces=ns) != "27"
+                or event.findtext("System/Channel", namespaces=ns) != "System"
+                or len(types) != 1 or types[0].text != "0"):
+            return None
+        timestamp = stamp.get("SystemTime", "")
+        if not timestamp.endswith("Z"):
+            return None
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        boot = (datetime.fromisoformat(timestamp) - epoch) // timedelta(microseconds=1)
+        if not 0 < boot <= time.time_ns() // 1000:
+            return None
+        return hashlib.sha256(machine.bytes).hexdigest(), boot
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError, ElementTree.ParseError):
+        return None
 
 
 def validate_limits(limits):
@@ -113,7 +160,10 @@ class Monitor:
         self.reuse_until = self.retry_after = 0
         self.recheck_after_drain = set()
         self.reads = 0
+        self.boot = boot_identity()
+        self.recovered_on_start = Counter()
         with closing(sqlite3.connect(history)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("CREATE TABLE IF NOT EXISTS samples "
                        "(account TEXT, at REAL, used INTEGER, reset INTEGER, PRIMARY KEY(account,at))")
             db.execute("CREATE TABLE IF NOT EXISTS observations "
@@ -122,10 +172,24 @@ class Monitor:
             db.execute("CREATE TABLE IF NOT EXISTS batches "
                        "(session TEXT, batch TEXT, account TEXT NOT NULL, started_at REAL NOT NULL, "
                        "exclusive INTEGER NOT NULL, finished_at REAL, PRIMARY KEY(session,batch))")
-            if "task_limits" not in {row[1] for row in db.execute("PRAGMA table_info(batches)")}:
-                db.execute("ALTER TABLE batches ADD COLUMN task_limits TEXT")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(batches)")}
+            for name, declaration in (("task_limits", "TEXT"), ("lifetime", "TEXT NOT NULL DEFAULT 'durable'"),
+                                      ("host_id", "TEXT"), ("boot_id", "INTEGER"), ("finish_reason", "TEXT")):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE batches ADD COLUMN {name} {declaration}")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_active_per_session "
                        "ON batches(account,session) WHERE finished_at IS NULL")
+            if self.boot:
+                host, boot = self.boot
+                # A late/older event or an unauditable legacy grant cannot prove the work ended.
+                recovered = db.execute(
+                    "UPDATE batches SET finished_at=?,finish_reason='host_reboot' "
+                    "WHERE finished_at IS NULL AND lifetime='local_boot' AND host_id=? "
+                    "AND typeof(boot_id)='integer' AND boot_id>0 AND boot_id<? "
+                    "AND typeof(started_at) IN ('integer','real') "
+                    "AND boot_id/1000000.0<=started_at AND started_at<? RETURNING account",
+                    (time.time(), host, boot, boot / 1_000_000))
+                self.recovered_on_start.update(account for account, in recovered)
 
     def sessions(self, db, now, account):
         home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
@@ -200,12 +264,14 @@ class Monitor:
                 if not self.account:
                     raise RuntimeError("account unavailable")
                 with closing(sqlite3.connect(self.history)) as db:
-                    active = db.execute("SELECT session,batch,started_at,exclusive FROM batches "
+                    active = db.execute("SELECT session,batch,started_at,exclusive,lifetime FROM batches "
                                         "WHERE account=? AND finished_at IS NULL ORDER BY started_at",
                                         (self.account,)).fetchall()
                 return {**usage, "serialize_margin_points": SERIALIZE_MARGIN_POINTS, "cache_seconds": self.cache_seconds,
-                        "active": [{"session": s, "batch": b, "started_at": utc(t), "exclusive": bool(x)}
-                                   for s, b, t, x in active]}
+                        "boot_recovery_available": self.boot is not None,
+                        "recovered_on_start": self.recovered_on_start[self.account],
+                        "active": [{"session": s, "batch": b, "started_at": utc(t), "exclusive": bool(x),
+                                    "lifetime": lifetime} for s, b, t, x, lifetime in active]}
             if path == "/sessions":
                 if sessions is None:
                     raise RuntimeError("local session counters unavailable")
@@ -222,13 +288,15 @@ class Monitor:
         # A known holder can always finish, even when the provider is offline.
         with closing(sqlite3.connect(self.history)) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT account,exclusive,finished_at,task_limits FROM batches "
+            row = db.execute("SELECT account,exclusive,finished_at,task_limits,finish_reason FROM batches "
                              "WHERE session=? AND batch=?", (session, batch)).fetchone()
             if row is None:
                 return {"decision": "unknown", "reason": "no_such_batch"}
-            account, exclusive, finished_at, saved = row
+            account, exclusive, finished_at, saved, finish_reason = row
+            if finished_at is not None and finish_reason == "host_reboot":
+                return {"decision": "finished", "reason": finish_reason}
             if finished_at is None:
-                db.execute("UPDATE batches SET finished_at=? WHERE session=? AND batch=?",
+                db.execute("UPDATE batches SET finished_at=?,finish_reason='finished_batch' WHERE session=? AND batch=?",
                            (time.time(), session, batch))
                 remaining = self.snapshot[0]["weekly_remaining_percent"] if self.snapshot else 0
                 if exclusive or near_floor(json.loads(saved or "{}"), remaining):
@@ -240,28 +308,31 @@ class Monitor:
                     self.reuse_until = 0
         return {"decision": "complete"}
 
-    def expired(self, session, batch, limits, reason):
-        with closing(sqlite3.connect(self.history)) as db:
-            row = db.execute("SELECT finished_at FROM batches WHERE session=? AND batch=?", (session, batch)).fetchone()
-        if row and row[0] is not None:
-            return {"limits": limits, "decision": "finished", "reason": "finished_batch"}
-        return {"limits": limits, "decision": "stop", "reason": reason, "already_active": row is not None}
-
-    def coordinate(self, path, session, batch, limits=None):
+    def coordinate(self, path, session, batch, limits=None, lifetime="durable"):
         with self.lock:
             if path == "/complete":
                 return self.complete(session, batch)
 
             validate_limits(limits)
+            if lifetime not in ("durable", "local_boot"):
+                raise ValueError("lifetime must be durable or local_boot")
+            # Completed or reboot-retired work is terminal, independently of quota availability.
+            with closing(sqlite3.connect(self.history)) as db:
+                prior = db.execute("SELECT finished_at,finish_reason,lifetime FROM batches "
+                                   "WHERE session=? AND batch=?", (session, batch)).fetchone()
+            if prior and prior[0] is not None:
+                return {"limits": limits, "decision": "finished", "reason": prior[1] or "finished_batch"}
+            if prior and prior[2] != lifetime:
+                return {"limits": limits, "decision": "stop", "reason": "lifetime_changed", "already_active": True}
             reason = time_boundary(limits)
             if reason:
-                return self.expired(session, batch, limits, reason)
+                return {"limits": limits, "decision": "stop", "reason": reason, "already_active": prior is not None}
             try:
                 self.refresh()
             except Exception:
                 reason = time_boundary(limits)
                 if reason:
-                    return self.expired(session, batch, limits, reason)
+                    return {"limits": limits, "decision": "stop", "reason": reason, "already_active": prior is not None}
                 raise
             usage = self.snapshot[0]
             remaining = usage["weekly_remaining_percent"]
@@ -271,11 +342,14 @@ class Monitor:
             encoded = json.dumps(limits, sort_keys=True, separators=(",", ":"))
             with closing(sqlite3.connect(self.history)) as db, db:
                 db.execute("BEGIN IMMEDIATE")
-                existing = db.execute("SELECT account,exclusive,finished_at,task_limits FROM batches "
+                existing = db.execute("SELECT account,exclusive,finished_at,task_limits,finish_reason,lifetime FROM batches "
                                       "WHERE session=? AND batch=?", (session, batch)).fetchone()
-                if existing and (existing[2] is not None or existing[0] != self.account):
-                    return {**info, "decision": "finished" if existing[2] is not None else "stop",
-                            "reason": "finished_batch" if existing[2] is not None else "account_changed"}
+                if existing and existing[2] is not None:
+                    return {**info, "decision": "finished", "reason": existing[4] or "finished_batch"}
+                if existing and existing[0] != self.account:
+                    return {**info, "decision": "stop", "reason": "account_changed"}
+                if existing and existing[5] != lifetime:
+                    return {**info, "decision": "stop", "reason": "lifetime_changed", "already_active": True}
                 reason = time_boundary(limits)
                 if not reason and existing and existing[3] != encoded:
                     reason = "limits_changed"
@@ -293,7 +367,8 @@ class Monitor:
                 if reason:
                     return {**info, "decision": "stop", "reason": reason, "already_active": existing is not None}
                 if existing:
-                    return {**info, "decision": "grant", "exclusive": bool(existing[1]), "replayed": True}
+                    return {**info, "decision": "grant", "exclusive": bool(existing[1]), "replayed": True,
+                            "lifetime": lifetime}
                 exclusive = near_floor(limits, remaining)
                 active = db.execute("SELECT session,exclusive,task_limits FROM batches "
                                     "WHERE account=? AND finished_at IS NULL", (self.account,)).fetchall()
@@ -304,9 +379,11 @@ class Monitor:
                 if drain or any(s == session for s, _, _ in active):
                     return {**info, "decision": "wait", "reason": "batch_in_progress",
                             "retry_after_seconds": min(5, self.cache_seconds)}
-                db.execute("INSERT INTO batches(session,batch,account,started_at,exclusive,task_limits) VALUES (?,?,?,?,?,?)",
-                           (session, batch, self.account, time.time(), exclusive, encoded))
-                return {**info, "decision": "grant", "exclusive": exclusive, "replayed": False}
+                host, boot = self.boot if lifetime == "local_boot" and self.boot else (None, None)
+                db.execute("INSERT INTO batches(session,batch,account,started_at,exclusive,task_limits,lifetime,"
+                           "host_id,boot_id) VALUES (?,?,?,?,?,?,?,?,?)",
+                           (session, batch, self.account, time.time(), exclusive, encoded, lifetime, host, boot))
+                return {**info, "decision": "grant", "exclusive": exclusive, "replayed": False, "lifetime": lifetime}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -346,7 +423,7 @@ class Handler(BaseHTTPRequestHandler):
             if not 1 <= size <= 2048:
                 raise ValueError()
             data = json.loads(self.rfile.read(size))
-            if not isinstance(data, dict) or data.keys() - {"session", "batch", "limits"}:
+            if not isinstance(data, dict) or data.keys() - {"session", "batch", "limits", "lifetime"}:
                 raise ValueError("expected a session, a batch, and task limits for /acquire")
             for key in ("session", "batch"):
                 value = data.get(key)
@@ -354,11 +431,14 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError(f"{key} must be a nonempty string (max 128 chars)")
             if self.path == "/acquire":
                 validate_limits(data.get("limits"))
+            if data.get("lifetime", "durable") not in ("durable", "local_boot"):
+                raise ValueError("lifetime must be durable or local_boot")
         except (ValueError, UnicodeError) as error:
             self.reply(400, {"error": str(error) or "invalid request"})
             return
         try:
-            body = self.server.monitor.coordinate(self.path, data["session"], data["batch"], data.get("limits"))
+            body = self.server.monitor.coordinate(self.path, data["session"], data["batch"], data.get("limits"),
+                                                  data.get("lifetime", "durable"))
         except Exception as error:
             print(f"Coordination failed: {type(error).__name__}", file=sys.stderr, flush=True)
             self.reply(503, {"error": "coordination unavailable"})

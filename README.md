@@ -33,10 +33,14 @@ Unix timestamp in seconds, or both. For "use at most N percentage points", read
 `/usage` once, set the floor to max(0, initial remaining minus N), and set
 `window_reset` to that snapshot's `resets_at`. Record those values once per task;
 reuse them across batches and restarts. Resolve deadlines in the user's timezone.
-Keep the same IDs and limits across retries. Only a `grant` permits work.
+If the entire batch and every child run only on this PC and must terminate on a
+full Windows restart, add `"lifetime":"local_boot"` to the acquire request. Use
+`"durable"` when remote, independently resumable, or uncertain work is involved.
+Keep the same IDs, limits and lifetime on retries. Only a `grant` permits work.
 For `wait`, wait `retry_after_seconds` and retry the same batch; for `stop`,
 wrap up without starting more work. Size batches to leave time for wrapping up.
-For `finished`, this batch is already done.
+For `finished`, the permit is closed. If the reason is `host_reboot`, inspect
+outputs and side effects before resuming the unfinished work under a fresh batch ID.
 On an unavailable response, pause new work and retry. A replayed grant refers
 to the same batch; check its state before executing it again. When the work
 and its child tasks have finished, or an unused grant is abandoned, POST the same
@@ -49,7 +53,16 @@ For a PowerShell request example, decision meanings and recovery of an interrupt
 
 - `GET /usage` reads the signed-in account's seven-day window on demand. Clients share a one-second cache and concurrent reads share a refresh. After a failed refresh the service waits at least 15 seconds before retrying the provider. Completing an exclusive batch invalidates the cache so the next decision refreshes the account reading.
 - `GET /sessions` reports local token counters for sessions associated with the account and updated in the last 24 hours. `GET /history` shows quota samples actually collected in the last 24 hours.
-- `GET /coordination` returns the snapshot, cache duration, serialization margin and active batches. Grants and completions survive a restart in `%LOCALAPPDATA%\CodexWeeklyCoordinator\usage-history.sqlite`. Codex contacts its provider for quota readings. Local history and grants are stored on this machine.
+- `GET /coordination` returns the snapshot, cache duration, serialization margin, boot-recovery status and active batches. The service stores its grant history in `%LOCALAPPDATA%\CodexWeeklyCoordinator\usage-history.sqlite`. Codex contacts its provider for quota readings.
+
+### Recovery after a Windows restart
+
+On startup, before admitting work, the coordinator checks the Windows System log
+for a newer full boot on the same machine. It can retire a `local_boot` grant
+recorded before that boot. The audit reason is `host_reboot`; the task's outcome
+still needs verification. A coordinator restart or waking from sleep preserves
+the permit. Missing boot evidence, older clients that omitted `lifetime`, and
+`durable` work leave the permit in place for normal completion or verification.
 
 The stop rule controls new batches from participating sessions. Work already dispatched, other devices, and delayed provider accounting can take the account below the target. Small batches near the floor reduce that risk. The API reports the account's weekly percentage as a whole number. Local token counts help compare sessions and cannot identify exactly what share of that percentage each consumed.
 

@@ -1,6 +1,7 @@
 """Exercise the real loopback HTTP coordinator with deterministic account quota inputs."""
 import http.client
 import json
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -40,17 +41,25 @@ class ControlledCodex:
 
 
 class CoordinationTest(unittest.TestCase):
+    HOST_A = "a" * 64
+    HOST_B = "b" * 64
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.db = Path(temp.name) / "coordination.sqlite"
         self.codex = ControlledCodex()
+        self.old_boot_us = (int(time.time()) - 7200) * 1_000_000
+        self.new_boot_us = (int(time.time()) - 3600) * 1_000_000
+        self.identity = (self.HOST_A, self.old_boot_us)
         self.start()
         self.addCleanup(self.stop)
 
     def start(self):
         self.server = Server(("127.0.0.1", 0), Handler)
-        self.monitor = Monitor(15, self.db)
+        with patch("usage_server.boot_identity", return_value=self.identity), \
+             patch("usage_server.Codex.read", side_effect=AssertionError("startup contacted upstream")):
+            self.monitor = Monitor(15, self.db)
         self.monitor.sessions = lambda *_: []
         self.monitor.codex = self.codex
         self.server.monitor = self.monitor
@@ -66,20 +75,33 @@ class CoordinationTest(unittest.TestCase):
         self.codex.remaining = remaining
         self.monitor.reuse_until = 0
 
-    def post(self, path, session, batch, limits=None):
+    def restart_on(self, identity):
+        self.stop()
+        self.identity = identity
+        self.start()
+
+    def record_prior_boot_starts(self):
+        # Put the simulated old grant times between the two full-boot events.
+        started_at = (self.old_boot_us + self.new_boot_us) / 2_000_000
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE batches SET started_at=? WHERE finished_at IS NULL", (started_at,))
+
+    def post(self, path, session, batch, limits=None, lifetime=None):
         body = {"session": session, "batch": batch}
         if limits is not None:
             body["limits"] = limits
+        if lifetime is not None:
+            body["lifetime"] = lifetime
         with closing(http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=15)) as c:
             c.request("POST", path, body=json.dumps(body),
                       headers={"Content-Type": "application/json"})
             response = c.getresponse()
             return response.status, json.loads(response.read())
 
-    def decision(self, path, client, limits=None):
+    def decision(self, path, client, limits=None, lifetime=None):
         if path == "/acquire" and limits is None:
             limits = {"remaining_floor": 20}
-        status, response = self.post(path, *client, limits)
+        status, response = self.post(path, *client, limits, lifetime)
         self.assertEqual(status, 200, response)
         return response["decision"]
 
@@ -236,6 +258,103 @@ class CoordinationTest(unittest.TestCase):
                 status, response = self.post("/acquire", *client, limits)
                 self.assertTrue(400 <= status < 500, (status, response))
         self.assertEqual(self.decision("/acquire", client, {"remaining_floor": 10}), "grant")
+
+    def test_reboot_migrates_old_database_and_recovers_only_local_work(self):
+        self.stop()
+        self.db = self.db.with_name("pre-boot-recovery.sqlite")
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("CREATE TABLE batches (session TEXT, batch TEXT, account TEXT NOT NULL, "
+                       "started_at REAL NOT NULL, exclusive INTEGER NOT NULL, finished_at REAL, "
+                       "task_limits TEXT, PRIMARY KEY(session,batch))")
+            db.executemany("INSERT INTO batches VALUES (?, 'b', 'test-account', 100, 0, ?, NULL)",
+                           [("legacy-active", None), ("legacy-done", 105.0)])
+        self.start()
+        self.publish(90)
+        for session, lifetime in (("local", "local_boot"), ("remote", "durable"), ("unspecified", None),
+                                  ("old-host", "local_boot"), ("missing-host", "local_boot"),
+                                  ("missing-boot", "local_boot"), ("invalid-boot", "local_boot"),
+                                  ("too-new", "local_boot"), ("out-of-order", "local_boot"),
+                                  ("normal-done", "local_boot")):
+            self.assertEqual(self.decision("/acquire", (session, "b"), lifetime=lifetime), "grant")
+        self.assertEqual(self.decision("/complete", ("normal-done", "b")), "complete")
+        self.record_prior_boot_starts()
+        with closing(sqlite3.connect(self.db)) as db, db:
+            normal_done = db.execute("SELECT finished_at,finish_reason FROM batches WHERE session='normal-done'").fetchone()
+            db.execute("UPDATE batches SET host_id=? WHERE session='old-host'", (self.HOST_B,))
+            db.execute("UPDATE batches SET host_id=NULL WHERE session='missing-host'")
+            db.execute("UPDATE batches SET boot_id=NULL WHERE session='missing-boot'")
+            db.execute("UPDATE batches SET boot_id='unusable' WHERE session='invalid-boot'")
+            db.execute("UPDATE batches SET started_at=? WHERE session='too-new'", (self.new_boot_us / 1e6 + 5,))
+            db.execute("UPDATE batches SET boot_id=? WHERE session='out-of-order'", (self.new_boot_us + 1_000_000,))
+        self.codex.fail = True
+        self.restart_on((self.HOST_A, self.new_boot_us))
+        with closing(sqlite3.connect(self.db)) as db:
+            retained = {row[0] for row in db.execute("SELECT session FROM batches WHERE finished_at IS NULL")}
+            self.assertEqual(retained, {"legacy-active", "remote", "unspecified", "old-host",
+                                        "missing-host", "missing-boot", "invalid-boot", "too-new", "out-of-order"})
+            rows = dict((session, (when, reason)) for session, when, reason in
+                        db.execute("SELECT session,finished_at,finish_reason FROM batches WHERE finished_at IS NOT NULL"))
+            self.assertEqual(set(rows), {"legacy-done", "normal-done", "local"})
+            self.assertEqual(rows["legacy-done"][0], 105.0)
+            self.assertEqual(rows["normal-done"], normal_done)
+            self.assertEqual(rows["local"][1], "host_reboot")
+        attempts = self.codex.calls
+        status, replay = self.post("/acquire", "local", "b", {"remaining_floor": 20}, "local_boot")
+        self.assertEqual((status, replay["decision"], replay["reason"]), (200, "finished", "host_reboot"))
+        self.assertEqual(self.codex.calls, attempts)
+
+    def test_local_permit_survives_same_boot_foreign_host_and_unavailable_identity(self):
+        owner, waiting = self.clients(2)
+        self.assertEqual(self.decision("/acquire", owner, lifetime="local_boot"), "grant")
+        self.record_prior_boot_starts()
+        for identity in ((self.HOST_A, self.old_boot_us), None, (self.HOST_B, self.new_boot_us),
+                         (self.HOST_A, self.old_boot_us - 1_000_000)):
+            with self.subTest(identity=identity):
+                self.restart_on(identity)
+                self.assertEqual(self.decision("/acquire", waiting, lifetime="local_boot"), "wait")
+        self.assertEqual(self.decision("/complete", owner), "complete")
+        self.restart_on(None)
+        self.assertEqual(self.decision("/acquire", waiting, lifetime="local_boot"), "grant")
+        self.record_prior_boot_starts()
+        self.restart_on((self.HOST_A, self.new_boot_us))
+        self.assertEqual(self.decision("/acquire", ("another", "job")), "wait")
+
+    def test_reboot_tombstone_and_late_requests_preserve_new_grant(self):
+        owner, waiting = self.clients(2)
+        status, _ = self.post("/acquire", *owner, {"remaining_floor": 20}, "invalid")
+        self.assertEqual(status, 400)
+        self.assertEqual(self.decision("/acquire", owner, lifetime="local_boot"), "grant")
+        status, changed = self.post("/acquire", *owner, {"remaining_floor": 20}, "durable")
+        self.assertEqual((status, changed["decision"], changed["reason"]), (200, "stop", "lifetime_changed"))
+        self.record_prior_boot_starts()
+        self.restart_on((self.HOST_A, self.new_boot_us))
+        fresh = (owner[0], "new-batch")
+        self.assertEqual(self.decision("/acquire", fresh, lifetime="local_boot"), "grant")
+        for path, limits, lifetime in (("/complete", None, None), ("/complete", None, None),
+                                       ("/acquire", {"remaining_floor": 20}, "local_boot")):
+            status, outcome = self.post(path, *owner, limits, lifetime)
+            self.assertEqual((status, outcome["decision"], outcome["reason"]), (200, "finished", "host_reboot"))
+        self.assertEqual(self.decision("/acquire", waiting), "wait")
+        self.assertEqual(self.decision("/complete", fresh), "complete")
+        self.assertEqual(self.decision("/acquire", waiting), "grant")
+
+    def test_recovery_write_failure_does_not_partially_release_holders(self):
+        self.publish(90)
+        for client in self.clients(3):
+            self.assertEqual(self.decision("/acquire", client, lifetime="local_boot"), "grant")
+        self.record_prior_boot_starts()
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("CREATE TRIGGER interrupt_recovery BEFORE UPDATE ON batches "
+                       "WHEN NEW.finish_reason='host_reboot' AND NEW.session='client-1' "
+                       "BEGIN SELECT RAISE(ABORT,'injected recovery write failure'); END")
+        with patch("usage_server.boot_identity", return_value=(self.HOST_A, self.new_boot_us)):
+            try:
+                Monitor(15, self.db)
+            except sqlite3.DatabaseError:
+                pass  # A failed startup and a service retaining all permits are both safe.
+        with closing(sqlite3.connect(self.db)) as db:
+            active = db.execute("SELECT COUNT(*) FROM batches WHERE finished_at IS NULL").fetchone()[0]
+            self.assertEqual(active, 3)
 
 
 if __name__ == "__main__":

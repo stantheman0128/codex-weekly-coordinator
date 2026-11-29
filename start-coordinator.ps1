@@ -25,7 +25,7 @@ function Get-CoordinatorStatus {
         throw "Could not read coordinator status at $baseUri/coordination ($($_.Exception.Message)). Check the listener, Codex sign-in, and $errorLog."
     }
     $fields = $state.PSObject.Properties.Name
-    foreach ($field in 'fetched_at', 'weekly_remaining_percent', 'serialize_margin_points', 'cache_seconds', 'active') {
+    foreach ($field in 'fetched_at', 'weekly_remaining_percent', 'serialize_margin_points', 'cache_seconds', 'boot_recovery_available', 'active') {
         if ($fields -notcontains $field) {
             throw "Port $port is occupied but /coordination is missing '$field'. Check the listener before starting a batch."
         }
