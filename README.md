@@ -1,18 +1,31 @@
 # Codex Weekly Coordinator
 
-A Windows loopback service lets Codex sessions share an account quota reading and request permission before starting a batch. The user gives each task its own weekly allowance, remaining-percentage floor, deadline, or a combination. A session within five percentage points of its floor requests one exclusive small batch.
+Tell Codex “leave 20% of my weekly quota” or “wrap up by 4 PM.” A Windows service checks the signed-in account before each participating session starts another small batch. Within five percentage points of a requested floor, it admits one batch at a time. A local dashboard shows the latest model, reasoning effort and Fast request for each chat and subagent.
+
+**This is a cooperative limit.** Running work, other account activity and delayed updates can take the balance below the target. A session budget measures the change on the whole account.
+
+[繁體中文安裝與用法](批次協調.md) · [Instructions installed for Codex](codex-rules.md)
 
 ## Install on Windows
 
-Use Python 3.11+ with `python.exe` on PATH and a Codex CLI signed in to the ChatGPT account you want to track. From the repository root, run this in PowerShell.
+Use Python 3.11+ with `python.exe` and `codex.exe` on PATH. Sign in to the Codex CLI with your ChatGPT account. No third-party Python packages are needed.
+
+**Ask Codex to install by repository name**
+
+> Install the GitHub project `stantheman0128/codex-weekly-coordinator` on this Windows PC. Review its installer and rules, preserve existing AGENTS.md instructions, run `python install.py` from the project directory and verify the local dashboard.
+
+**Or use PowerShell with GitHub CLI**
 
 ```powershell
-$installDir = Join-Path $env:LOCALAPPDATA 'CodexWeeklyCoordinator'
-New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-$files = 'usage_server.py', 'reset_monitor.py', 'reset_delivery.py', 'codex_notify.py', 'start-coordinator.ps1', 'session_runtime.py', 'live.html'
-Copy-Item -LiteralPath $files -Destination $installDir
-& "$installDir/start-coordinator.ps1"
+gh repo clone stantheman0128/codex-weekly-coordinator
+python .\codex-weekly-coordinator\install.py
 ```
+
+You can also download the ZIP from GitHub, extract it and run `python install.py` from the extracted folder. The installer copies the service into `%LOCALAPPDATA%\CodexWeeklyCoordinator`, backs up existing global instructions before appending its rules, and starts the service. Existing manual coordinator instructions are preserved. Open [the dashboard](http://127.0.0.1:48761/live) and start a fresh Codex chat.
+
+> Fix the failing tests in small batches. Stop when weekly remaining reaches 20% or by 4 PM today, whichever comes first.
+
+**Before installing** — The service reads local Codex metadata, including session names and IDs, and uses your signed-in CLI to check quota. Reset notifications can queue messages and wake eligible idle threads, which may consume quota. Keep it on loopback and use it only on a trusted PC. Some subagents may receive updates only through the coordinator API. See [reset behavior and opt-out](#weekly-reset-notifications).
 
 The starter returns the current coordination status. Sessions on this machine reach the same service at `http://127.0.0.1:48761`. The starter launches it on demand and reuses an existing healthy instance. After a reboot, the next invocation starts it again.
 
@@ -23,42 +36,13 @@ The visible page refreshes every three seconds. Runtime queries read local SQLit
 
 Model and reasoning effort prefer same-turn request metadata, then feedback tags, then a matching local turn context. The saved picker settings are separate. A speed of `fast` means the matching local turn requested priority. This is not a server-side receipt or a billing record. The dashboard shows the evidence time and leaves missing speeds unknown. An in-progress turn with no signs of activity for five minutes is marked quiet. This status never releases permits or restarts work. Local metadata formats can change with Codex versions. Restrict the listener to loopback because the dashboard includes chat names and IDs.
 
-## Give Codex the rule
+## Codex instructions
 
-Add the following to the user's global Codex instructions (normally `~/.codex/AGENTS.md`). For example: 「幫我逐項修好測試，做到 weekly 剩 20% 就停。」
+The installer adds [these global rules](codex-rules.md) to AGENTS.md under CODEX_HOME, normally ~/.codex. For manual setup, run `python install.py --skip-rules` and merge the instructions yourself. `python install.py --no-start` installs files and rules without starting the service. If a different version is installed, setup stops before replacing its files.
 
-```markdown
-When the user gives a weekly quota or work deadline, coordinate the task through
-http://127.0.0.1:48761. Finish earlier when the task is complete.
-If the service is offline, run the following in PowerShell and retry:
-`& "$env:LOCALAPPDATA/CodexWeeklyCoordinator/start-coordinator.ps1"`.
+To remove the managed instructions, run `python install.py --remove-rules`. The service, history and manual instructions stay in place. If you edited the block, review it manually. No Windows startup task is created.
 
-Before each bounded, independently finishable batch, POST JSON to `/acquire`
-at the same base URL (Content-Type: application/json), with `session` set to this
-thread's stable ID and `batch` to a new UUID. Include a `limits` object:
-`remaining_floor` for a requested remaining percentage, `deadline` for an absolute
-Unix timestamp in seconds, or both. For "use at most N percentage points", read
-`/usage` once, set the floor to max(0, initial remaining minus N), and set
-`window_reset` to that snapshot's `resets_at`. Record those values once per task;
-reuse them across batches and restarts. Resolve deadlines in the user's timezone.
-If the entire batch and every child run only on this PC and must terminate on a
-full Windows restart, add `"lifetime":"local_boot"` to the acquire request. Use
-`"durable"` when remote, independently resumable, or uncertain work is involved.
-Keep the same IDs, limits and lifetime on retries. Only a `grant` permits work.
-For `wait`, wait `retry_after_seconds` and retry the same batch; for `stop`,
-wrap up without starting more work. Size batches to leave time for wrapping up.
-For `finished`, the permit is closed. If the reason is `host_reboot`, inspect
-outputs and side effects before resuming the unfinished work under a fresh batch ID.
-On an unavailable response, pause new work and retry. A replayed grant refers
-to the same batch; check its state before executing it again. When the work
-and its child tasks have finished, or an unused grant is abandoned, POST the same
-session and batch IDs to `/complete` (omit limits) and verify the `complete` decision.
-Treat a new reset event ID or a Weekly Coordinator notification as a quota update.
-Preserve all original task limits. Only resume authorized work that can cross a
-reset after checking its progress and obtaining a fresh grant.
-```
-
-For a PowerShell request example, decision meanings and recovery of an interrupted batch, see the [batch guide in Traditional Chinese](批次協調.md).
+See [the Traditional Chinese guide](批次協調.md) for request examples and recovery of interrupted batches.
 
 ## What gets measured
 
