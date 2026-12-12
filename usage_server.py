@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -14,9 +15,12 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 from xml.etree import ElementTree
 
+import reset_monitor
+from reset_delivery import ResetDelivery
 
 SERIALIZE_MARGIN_POINTS = 5
 
@@ -154,9 +158,18 @@ class Monitor:
         self.cache_seconds = cache_seconds
         self.history = history
         self.codex = Codex()
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self.changed = threading.Condition(self.lock)
+        self.reset_waiters = 0
+        self.poll_wake = threading.Event()
+        self.poll_stop = threading.Event()
+        self.poll_thread = None
+        self.last_read = None
+        self.last_interest = None
+        self.failures = 0
         self.snapshot = None
         self.account = None
+        self.account_generation = 0
         self.reuse_until = self.retry_after = 0
         self.recheck_after_drain = set()
         self.reads = 0
@@ -164,6 +177,7 @@ class Monitor:
         self.recovered_on_start = Counter()
         with closing(sqlite3.connect(history)) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            reset_monitor.create_schema(db)
             db.execute("CREATE TABLE IF NOT EXISTS samples "
                        "(account TEXT, at REAL, used INTEGER, reset INTEGER, PRIMARY KEY(account,at))")
             db.execute("CREATE TABLE IF NOT EXISTS observations "
@@ -190,6 +204,64 @@ class Monitor:
                     "AND boot_id/1000000.0<=started_at AND started_at<? RETURNING account",
                     (time.time(), host, boot, boot / 1_000_000))
                 self.recovered_on_start.update(account for account, in recovered)
+        self.delivery = ResetDelivery(history)
+
+    def poll_interval(self):
+        if self.failures:
+            return max(1, self.retry_after - time.monotonic())
+        if self.snapshot:
+            reset = self.snapshot[0]["resets_at"]
+            if reset and -120 <= reset - time.time() <= 60:
+                return 2
+        if self.reset_waiters or (self.last_interest is not None and time.monotonic() - self.last_interest < 60):
+            return 12
+        if self.account:
+            try:
+                with closing(sqlite3.connect(self.history)) as db:
+                    if db.execute("SELECT 1 FROM batches WHERE account=? AND finished_at IS NULL LIMIT 1",
+                                  (self.account,)).fetchone():
+                        return 12
+            except sqlite3.Error:
+                return 12  # A temporarily unavailable database should not terminate the worker.
+        return 60
+
+    def polling_loop(self):
+        while not self.poll_stop.is_set():
+            with self.lock:
+                self.poll_wake.clear()
+                if self.poll_stop.is_set():
+                    return
+                if self.failures:
+                    delay = self.retry_after - time.monotonic()
+                elif self.last_read is None:
+                    delay = 0
+                else:
+                    delay = self.last_read + self.poll_interval() - time.monotonic()
+                if delay <= 0:
+                    try:
+                        self.refresh(force=True)
+                    except Exception as error:
+                        print(f"Background quota read failed: {type(error).__name__}", file=sys.stderr, flush=True)
+                    continue
+            self.poll_wake.wait(max(.01, delay))
+
+    def start_polling(self):
+        with self.lock:
+            if self.poll_thread and self.poll_thread.is_alive():
+                return
+            self.poll_stop.clear()
+            self.delivery.start()
+            self.poll_thread = threading.Thread(target=self.polling_loop, name="weekly-quota", daemon=True)
+            self.poll_thread.start()
+
+    def stop_polling(self):
+        self.poll_stop.set()
+        self.poll_wake.set()
+        with self.changed:
+            self.changed.notify_all()
+        if self.poll_thread:
+            self.poll_thread.join()
+        self.delivery.stop()
 
     def sessions(self, db, now, account):
         home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
@@ -213,9 +285,9 @@ class Monitor:
                            "first_observed_at": utc(first_at), "tokens_since_first_observation": total - first_tokens})
         return result
 
-    def refresh(self):
+    def refresh(self, force=False):
         now = time.monotonic()
-        if self.snapshot and now < self.reuse_until:
+        if not force and self.snapshot and now < self.reuse_until:
             return
         if now < self.retry_after:
             raise RuntimeError("waiting to retry Codex")
@@ -236,6 +308,7 @@ class Monitor:
                      "ordinary_usage_allowed": result.get("ordinaryUsageAllowed"),
                      "upstream_read_count_since_start": self.reads}
             sessions = None
+            event = latest = None
             if account:
                 with closing(sqlite3.connect(self.history)) as db, db:
                     db.execute("INSERT INTO samples VALUES (?,?,?,?)",
@@ -244,15 +317,61 @@ class Monitor:
                         sessions = self.sessions(db, now_wall, account)
                     except sqlite3.Error:
                         pass
+                    event = reset_monitor.observe(db, account, usage, now_wall)
+                    if event:
+                        self.delivery.observe(db, account, event)
+                    latest = event or reset_monitor.read_events(db, account)
+            account_changed = account != self.account
+            usage.update(latest_reset=latest, reset_cursor=latest["id"] if latest else 0)
             self.account = account
+            self.delivery.account = account
             self.snapshot = (usage, sessions)
             ttl = self.cache_seconds
             if weekly.get("resetsAt") is not None:
                 ttl = min(ttl, max(0, weekly["resetsAt"] - now_wall))
-            self.reuse_until = time.monotonic() + ttl
+            self.last_read = time.monotonic()
+            self.reuse_until = self.last_read + ttl
+            self.failures = 0
+            if account_changed:
+                self.account_generation += 1
+            if event or account_changed:
+                with self.changed:
+                    self.changed.notify_all()
+            self.poll_wake.set()
         except Exception:
-            self.retry_after = time.monotonic() + max(15, self.cache_seconds)
+            self.failures += 1
+            self.retry_after = time.monotonic() + min(300, max(15, self.cache_seconds) * 2**min(self.failures - 1, 5))
             raise
+
+    def resets(self, after, wait):
+        end = time.monotonic() + wait
+        with self.changed:
+            self.refresh()
+            account = self.account
+            generation = self.account_generation
+            if not account:
+                raise RuntimeError("account unavailable")
+            self.reset_waiters += 1
+            self.poll_wake.set()
+            try:
+                while self.account_generation == generation:
+                    with closing(sqlite3.connect(self.history)) as db:
+                        events = reset_monitor.read_events(db, account, after)
+                    remaining = end - time.monotonic()
+                    if events or remaining <= 0 or self.poll_stop.is_set():
+                        return 200, {"events": events, "cursor": events[-1]["id"] if events else after,
+                                     "latest_cursor": self.snapshot[0]["reset_cursor"]}
+                    self.changed.wait(remaining)
+                return 409, {"error": "account_changed"}
+            finally:
+                self.reset_waiters -= 1
+
+    def delivery_request(self, path, data):
+        with self.lock:
+            self.refresh()
+            if not self.account:
+                raise RuntimeError("account unavailable")
+            return self.delivery.handle(path, data, self.account)
 
     def read(self, path):
         with self.lock:
@@ -310,80 +429,98 @@ class Monitor:
 
     def coordinate(self, path, session, batch, limits=None, lifetime="durable"):
         with self.lock:
-            if path == "/complete":
-                return self.complete(session, batch)
-
-            validate_limits(limits)
-            if lifetime not in ("durable", "local_boot"):
-                raise ValueError("lifetime must be durable or local_boot")
-            # Completed or reboot-retired work is terminal, independently of quota availability.
+            self.last_interest = time.monotonic()
+            self.poll_wake.set()
+            result = self.decide(path, session, batch, limits, lifetime)
             with closing(sqlite3.connect(self.history)) as db:
-                prior = db.execute("SELECT finished_at,finish_reason,lifetime FROM batches "
-                                   "WHERE session=? AND batch=?", (session, batch)).fetchone()
-            if prior and prior[0] is not None:
-                return {"limits": limits, "decision": "finished", "reason": prior[1] or "finished_batch"}
-            if prior and prior[2] != lifetime:
-                return {"limits": limits, "decision": "stop", "reason": "lifetime_changed", "already_active": True}
+                owner = db.execute("SELECT account,task_limits FROM batches WHERE session=? AND batch=?",
+                                   (session, batch)).fetchone()
+            account = owner[0] if owner else self.account
+            details = {"latest_reset": None, "reset_cursor": 0}
+            if account and account == self.account and self.snapshot:
+                usage = self.snapshot[0]
+                details.update(latest_reset=usage["latest_reset"], reset_cursor=usage["reset_cursor"])
+            result.update(details)
+            if account and account == self.account and path == "/acquire":
+                saved_limits = json.loads(owner[1]) if owner and owner[1] else limits
+                self.delivery.record(account, session, batch, saved_limits, result)
+            return result
+
+    def decide(self, path, session, batch, limits, lifetime):
+        if path == "/complete":
+            return self.complete(session, batch)
+
+        validate_limits(limits)
+        if lifetime not in ("durable", "local_boot"):
+            raise ValueError("lifetime must be durable or local_boot")
+        # Completed or reboot-retired work is terminal, independently of quota availability.
+        with closing(sqlite3.connect(self.history)) as db:
+            prior = db.execute("SELECT finished_at,finish_reason,lifetime FROM batches "
+                               "WHERE session=? AND batch=?", (session, batch)).fetchone()
+        if prior and prior[0] is not None:
+            return {"limits": limits, "decision": "finished", "reason": prior[1] or "finished_batch"}
+        if prior and prior[2] != lifetime:
+            return {"limits": limits, "decision": "stop", "reason": "lifetime_changed", "already_active": True}
+        reason = time_boundary(limits)
+        if reason:
+            return {"limits": limits, "decision": "stop", "reason": reason, "already_active": prior is not None}
+        try:
+            self.refresh()
+        except Exception:
             reason = time_boundary(limits)
             if reason:
                 return {"limits": limits, "decision": "stop", "reason": reason, "already_active": prior is not None}
-            try:
-                self.refresh()
-            except Exception:
-                reason = time_boundary(limits)
-                if reason:
-                    return {"limits": limits, "decision": "stop", "reason": reason, "already_active": prior is not None}
-                raise
-            usage = self.snapshot[0]
-            remaining = usage["weekly_remaining_percent"]
-            if not self.account or type(remaining) is not int or not 0 <= remaining <= 100:
-                raise RuntimeError("account or weekly percentage unavailable")
-            info = {"weekly_remaining_percent": remaining, "fetched_at": usage["fetched_at"], "limits": limits}
-            encoded = json.dumps(limits, sort_keys=True, separators=(",", ":"))
-            with closing(sqlite3.connect(self.history)) as db, db:
-                db.execute("BEGIN IMMEDIATE")
-                existing = db.execute("SELECT account,exclusive,finished_at,task_limits,finish_reason,lifetime FROM batches "
-                                      "WHERE session=? AND batch=?", (session, batch)).fetchone()
-                if existing and existing[2] is not None:
-                    return {**info, "decision": "finished", "reason": existing[4] or "finished_batch"}
-                if existing and existing[0] != self.account:
-                    return {**info, "decision": "stop", "reason": "account_changed"}
-                if existing and existing[5] != lifetime:
-                    return {**info, "decision": "stop", "reason": "lifetime_changed", "already_active": True}
-                reason = time_boundary(limits)
-                if not reason and existing and existing[3] != encoded:
-                    reason = "limits_changed"
-                if not reason and "window_reset" in limits:
-                    observed_reset = usage["resets_at"]
-                    if type(observed_reset) is not int:
-                        raise RuntimeError("weekly reset unavailable")
-                    # Small timestamp adjustments can refer to the very same window.
-                    if abs(limits["window_reset"] - observed_reset) > 60:
-                        reason = "window_changed"
-                if not reason and remaining <= limits.get("remaining_floor", -1):
-                    reason = "weekly_floor"
-                if not reason and usage["ordinary_usage_allowed"] is not True:
-                    reason = "ordinary_usage_unavailable"
-                if reason:
-                    return {**info, "decision": "stop", "reason": reason, "already_active": existing is not None}
-                if existing:
-                    return {**info, "decision": "grant", "exclusive": bool(existing[1]), "replayed": True,
-                            "lifetime": lifetime}
-                exclusive = near_floor(limits, remaining)
-                active = db.execute("SELECT session,exclusive,task_limits FROM batches "
-                                    "WHERE account=? AND finished_at IS NULL", (self.account,)).fetchall()
-                holder_near_floor = any(x or near_floor(json.loads(saved or "{}"), remaining) for _, x, saved in active)
-                drain = bool(active) and (exclusive or holder_near_floor)
-                if drain:
-                    self.recheck_after_drain.add(self.account)
-                if drain or any(s == session for s, _, _ in active):
-                    return {**info, "decision": "wait", "reason": "batch_in_progress",
-                            "retry_after_seconds": min(5, self.cache_seconds)}
-                host, boot = self.boot if lifetime == "local_boot" and self.boot else (None, None)
-                db.execute("INSERT INTO batches(session,batch,account,started_at,exclusive,task_limits,lifetime,"
-                           "host_id,boot_id) VALUES (?,?,?,?,?,?,?,?,?)",
-                           (session, batch, self.account, time.time(), exclusive, encoded, lifetime, host, boot))
-                return {**info, "decision": "grant", "exclusive": exclusive, "replayed": False, "lifetime": lifetime}
+            raise
+        usage = self.snapshot[0]
+        remaining = usage["weekly_remaining_percent"]
+        if not self.account or type(remaining) is not int or not 0 <= remaining <= 100:
+            raise RuntimeError("account or weekly percentage unavailable")
+        info = {"weekly_remaining_percent": remaining, "fetched_at": usage["fetched_at"], "limits": limits}
+        encoded = json.dumps(limits, sort_keys=True, separators=(",", ":"))
+        with closing(sqlite3.connect(self.history)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("SELECT account,exclusive,finished_at,task_limits,finish_reason,lifetime FROM batches "
+                                  "WHERE session=? AND batch=?", (session, batch)).fetchone()
+            if existing and existing[2] is not None:
+                return {**info, "decision": "finished", "reason": existing[4] or "finished_batch"}
+            if existing and existing[0] != self.account:
+                return {**info, "decision": "stop", "reason": "account_changed"}
+            if existing and existing[5] != lifetime:
+                return {**info, "decision": "stop", "reason": "lifetime_changed", "already_active": True}
+            reason = time_boundary(limits)
+            if not reason and existing and existing[3] != encoded:
+                reason = "limits_changed"
+            if not reason and "window_reset" in limits:
+                observed_reset = usage["resets_at"]
+                if type(observed_reset) is not int:
+                    raise RuntimeError("weekly reset unavailable")
+                # Small timestamp adjustments can refer to the very same window.
+                if abs(limits["window_reset"] - observed_reset) > 60:
+                    reason = "window_changed"
+            if not reason and remaining <= limits.get("remaining_floor", -1):
+                reason = "weekly_floor"
+            if not reason and usage["ordinary_usage_allowed"] is not True:
+                reason = "ordinary_usage_unavailable"
+            if reason:
+                return {**info, "decision": "stop", "reason": reason, "already_active": existing is not None}
+            if existing:
+                return {**info, "decision": "grant", "exclusive": bool(existing[1]), "replayed": True,
+                        "lifetime": lifetime}
+            exclusive = near_floor(limits, remaining)
+            active = db.execute("SELECT session,exclusive,task_limits FROM batches "
+                                "WHERE account=? AND finished_at IS NULL", (self.account,)).fetchall()
+            holder_near_floor = any(x or near_floor(json.loads(saved or "{}"), remaining) for _, x, saved in active)
+            drain = bool(active) and (exclusive or holder_near_floor)
+            if drain:
+                self.recheck_after_drain.add(self.account)
+            if drain or any(s == session for s, _, _ in active):
+                return {**info, "decision": "wait", "reason": "batch_in_progress",
+                        "retry_after_seconds": min(5, self.cache_seconds)}
+            host, boot = self.boot if lifetime == "local_boot" and self.boot else (None, None)
+            db.execute("INSERT INTO batches(session,batch,account,started_at,exclusive,task_limits,lifetime,"
+                       "host_id,boot_id) VALUES (?,?,?,?,?,?,?,?,?)",
+                       (session, batch, self.account, time.time(), exclusive, encoded, lifetime, host, boot))
+            return {**info, "decision": "grant", "exclusive": exclusive, "replayed": False, "lifetime": lifetime}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -397,12 +534,27 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.local_client():
             return
-        if self.path not in {"/usage", "/sessions", "/history", "/coordination"}:
-            self.send_error(404)
-            return
         try:
-            body = self.server.monitor.read(self.path)
-            status = 200
+            url = urlsplit(self.path)
+            if url.path == "/resets":
+                params = parse_qs(url.query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+                if params.keys() - {"after", "wait"} or any(len(v) != 1 for v in params.values()):
+                    raise ValueError("expected one after and one wait parameter")
+                after = int(params.get("after", ["0"])[0])
+                wait = float(params.get("wait", ["0"])[0])
+                if not 0 <= after < 2**63 or not math.isfinite(wait) or wait < 0:
+                    raise ValueError("invalid reset cursor or wait")
+                status, body = self.server.monitor.resets(after, min(wait, 45))
+            elif url.path.startswith("/reset/"):
+                status, body = self.server.monitor.delivery_request(self.path, None)
+            elif self.path in {"/usage", "/sessions", "/history", "/coordination"}:
+                body = self.server.monitor.read(self.path)
+                status = 200
+            else:
+                self.send_error(404)
+                return
+        except ValueError as error:
+            status, body = 400, {"error": str(error)}
         except Exception as error:
             print(f"Read failed: {type(error).__name__}", file=sys.stderr, flush=True)
             body = {"error": "fresh data unavailable"}
@@ -412,7 +564,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.local_client():
             return
-        if self.path not in {"/acquire", "/complete"}:
+        delivery_route = self.path.startswith("/reset/")
+        if not delivery_route and self.path not in {"/acquire", "/complete"}:
             self.send_error(404)
             return
         if self.headers.get_content_type() != "application/json":
@@ -420,9 +573,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 1 <= size <= 2048:
+            if not 1 <= size <= (4096 if delivery_route else 2048):
                 raise ValueError()
             data = json.loads(self.rfile.read(size))
+            if delivery_route:
+                if not isinstance(data, dict):
+                    raise ValueError("expected a JSON object")
+                status, body = self.server.monitor.delivery_request(self.path, data)
+                self.reply(status, body)
+                return
             if not isinstance(data, dict) or data.keys() - {"session", "batch", "limits", "lifetime"}:
                 raise ValueError("expected a session, a batch, and task limits for /acquire")
             for key in ("session", "batch"):
@@ -435,6 +594,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("lifetime must be durable or local_boot")
         except (ValueError, UnicodeError) as error:
             self.reply(400, {"error": str(error) or "invalid request"})
+            return
+        except Exception as error:
+            print(f"Reset delivery request failed: {type(error).__name__}", file=sys.stderr, flush=True)
+            self.reply(503, {"error": "delivery unavailable"})
             return
         try:
             body = self.server.monitor.coordinate(self.path, data["session"], data["batch"], data.get("limits"),
@@ -467,10 +630,24 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=48761)
     parser.add_argument("--cache-seconds", type=int, default=1, choices=range(1, 3601), metavar="1..3600")
     parser.add_argument("--history", type=Path, required=True)
+    parser.add_argument("--handover", action="store_true",
+                        help="warm up first, then wait for a BIND line on stdin from a local upgrade supervisor")
     args = parser.parse_args()
-    with Server(("127.0.0.1", args.port), Handler) as server:
+    with Server(("127.0.0.1", args.port), Handler, bind_and_activate=not args.handover) as server:
         server.monitor = Monitor(args.cache_seconds, args.history)
         try:
+            if args.handover:
+                server.monitor.refresh()
+                if not server.monitor.account:
+                    raise RuntimeError("No account available for handover")
+                print("READY", flush=True)
+                if sys.stdin.readline().strip() != "BIND":
+                    raise SystemExit("Handover cancelled")
+                server.server_bind()
+                server.server_activate()
+                print("BOUND", flush=True)
+            server.monitor.start_polling()
             server.serve_forever()
         finally:
+            server.monitor.stop_polling()
             server.monitor.codex.close()
