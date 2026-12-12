@@ -54,12 +54,24 @@ See [the Traditional Chinese guide](批次協調.md) for request examples and re
 
 While the service is running, one background worker checks the account roughly every 60 seconds when idle, every 12 seconds during coordinated activity or a long poll, and every 2 seconds from one minute before the predicted reset through two minutes after. Foreground reads also contribute fresh observations. Provider failures back off from at least 15 seconds up to five minutes. These intervals govern local checks. The provider controls when updated usage becomes visible.
 
-The first observation establishes an account baseline. A reset event requires a fresh, usable reading with the reset timestamp more than 60 seconds ahead of the previous window, plus either a lower used percentage or evidence that the previous window has elapsed. Changes to percentage and timestamp may arrive on separate reads. The coordinator records the confirmed event in SQLite so clients can replay it after a restart.
+The first reading establishes a baseline for each account. The [dashboard](http://127.0.0.1:48761/live) shows the latest change, the time the coordinator detected it and the next expected reset. The service compares the provider's reset time and remaining quota independently. A shift of up to 60 seconds counts as clock drift.
+
+| Event type | Evidence from usable readings | Eligible for reset notification |
+|---|---|---|
+| `scheduled_reset` | The old window elapsed and the reset time advanced by over 60 seconds. | Yes |
+| `early_reset` | Before expiry, the reset time advanced by over 60 seconds and remaining quota increased. | Yes |
+| `quota_refill` | Remaining quota increased, including a return to 100%, without evidence of a new window. | No |
+| `reset_time_adjusted` | The reset time shifted by over 60 seconds without evidence of a new window or refill. | No |
+
+With a single signal, `quota_pending` shows the tentative type and the worker checks again in about two seconds. A second fresh reading must support it within 120 seconds. Cache hits cannot confirm a change. If the other signal follows within that interval, the log can show both an earlier observation and a confirmed reset. Only the reset can trigger delivery. These classifications are local inferences. Detection time can lag the provider's change.
+
+For a percentage-point budget, the coordinator groups grants by account, session and identical limits from the first grant. It subtracts observed refills from the balance used to check the original floor. When different, `effective_remaining_percent` shows that adjusted balance and `weekly_remaining_percent` shows the account balance. A change of more than 60 seconds to a bound `window_reset` still stops the task as a precaution. Absolute floors use the account balance.
 
 | Endpoint | Use |
 |---|---|
 | `GET /usage`, `GET /coordination`, `POST /acquire`, `POST /complete` | Existing clients can read `latest_reset` and `reset_cursor` alongside their usual response. Before the first confirmed event, these are `null` and `0`. |
 | `GET /resets?after=N&wait=45` | Return account events with IDs above the saved cursor, in order. The server can hold the connection for up to 45 seconds and returns an empty list on timeout. Process `events`, save `cursor`, then repeat. Set `wait=0` for a single read. |
+| `GET /quota-events?after=N&wait=45` | Replay all four types from SQLite with the same polling options. Use the separate `quota_cursor` from `/usage` to wait for new changes, or start at 0 for history. `latest_quota_event` shows the last change. Only reset entries have a non-null `reset_id` linking them to `/resets`. |
 | `GET /reset/status` | Inspect notification delivery status for the current account. |
 | `POST /reset/subscribe` | Send `{"session":"<thread ID>","wake":true}` to request a one-shot wake for authorized work that is waiting or paused for quota. The session must have a recent permit of its own. |
 | `POST /reset/unsubscribe` | Send `{"session":"<thread ID>"}` to cancel participation in delivery. |

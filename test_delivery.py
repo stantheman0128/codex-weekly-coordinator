@@ -43,6 +43,25 @@ class DeliveryTest(ResetFixture):
         while self.monitor.delivery.dispatch():
             pass
 
+    def test_refill_and_time_change_leave_one_shot_wake_intact(self):
+        self.publish(85, self.first_reset)
+        self.assertEqual(self.ok("/acquire", self.batch(5, 20))["decision"], "stop")
+        for _ in range(2):
+            self.publish(0, self.first_reset)
+        self.publish(90, self.first_reset)
+        for _ in range(2):
+            self.publish(90, self.following_reset)
+        self.drain()
+        self.notify.assert_not_called()
+        self.assertEqual(self.ok("/reset/status")["listeners"], {"wake": 1})
+        self.publish(0, self.following_reset)
+        self.publish(0, self.following_reset + 13)
+        self.drain()
+        self.notify.assert_called_once()
+        self.assertTrue(self.notify.call_args.args[5])
+        self.assertEqual(self.notify.call_args.args[2], self.events()[0]["id"])
+        self.assertEqual(self.ok("/reset/status")["listeners"], {})
+
     def test_existing_active_wait_and_stopped_client_receive_only_their_mode(self):
         self.publish(75, self.first_reset)
         # Existing coordinator installations can already have an active legacy batch without a listener.

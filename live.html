@@ -69,6 +69,8 @@ footer{margin:18px 0 38px;font-size:13px}
 <article>執行中已請求 Fast<strong id="fast">—</strong><small id="missing">依本回合紀錄</small></article>
 <article>Weekly 剩餘<strong id="quota">—</strong><small id="quotaTime">帳號共用</small></article>
 </div>
+<div class="flex" style="margin-top:12px"><span id="quotaEvent">—</span>
+<span id="quotaNext">—</span><a href="/quota-events">額度異動紀錄</a></div>
 <p id="error" role="alert"></p>
 <section class="panel">
 <div class="tools"><div class="tabs" id="tabs"><button data-mode="active" aria-pressed="true">執行中</button><button data-mode="recent" aria-pressed="false">最近 24 小時</button><button data-mode="unknown" aria-pressed="false">待確認</button></div>
@@ -83,6 +85,8 @@ footer{margin:18px 0 38px;font-size:13px}
 <script>
 const $=id=>document.getElementById(id), put=(id,value)=>$(id).textContent=value;
 const stamp=t=>t?new Date(Date.parse(t)+28800000).toISOString().slice(5,19).replace('T',' '):'—';
+const quotaTypes={scheduled_reset:'到期重設',early_reset:'提前重設',quota_refill:'額度回補',reset_time_adjusted:'重設時間調整'};
+const marker=t=>t?stamp(new Date(t*1000).toISOString()):'—';
 const states={active:'執行中',quiet:'待確認',completed:'已完成',failed:'失敗',interrupted:'已中斷',archived:'已封存',unknown:'無回合資料'};
 const speeds={standard:'Standard',fast:'⚡ Fast',ultrafast:'⚡ Ultrafast',unknown:'未知'};
 const sources={request:'請求紀錄',feedback_tags:'回合標籤',turn_context:'回合設定'};
@@ -123,6 +127,15 @@ function render(){
   put('fast',active.filter(r=>['fast','ultrafast'].includes(r.speed)).length+' / '+active.length);
   put('missing','速度未知 '+active.filter(r=>r.speed==='unknown').length+' 個');
   put('quota',data.weekly_remaining_percent+'%');put('quotaTime','取樣 '+stamp(data.quota_at));
+  const e=data.latest_quota_event;
+  let note='尚未記錄額度異動';
+  if(e){
+    const diff=e.type==='reset_time_adjusted'?marker(e.previous_resets_at)+' → '+marker(e.resets_at)
+      :'剩餘 '+(100-e.previous_used_percent)+'% → '+e.weekly_remaining_percent+'%';
+    note=stamp(e.detected_at)+' 偵測到'+quotaTypes[e.type]+'　'+diff;
+  }
+  put('quotaEvent',note+(data.quota_pending?'　確認中 · '+quotaTypes[data.quota_pending]:''));
+  put('quotaNext','預計下次重設　'+marker(data.resets_at));
   const byId=new Map(all.map(r=>[r.session,r])),children=new Map(),ids=new Set();
   for(const r of all){
     if(!children.has(r.parent))children.set(r.parent,[]);children.get(r.parent).push(r);
@@ -148,7 +161,7 @@ async function update(){
     put('error',data.warnings.length?'部分本機紀錄無法讀取，速度資訊可能不完整。':'');
   }catch{
     data=null;$('rows').replaceChildren();$('blank').hidden=false;
-    for(const id of ['roots','agents','quiet','fast','missing','quota','quotaTime'])put(id,'—');
+    for(const id of ['roots','agents','quiet','fast','missing','quota','quotaTime','quotaEvent','quotaNext'])put(id,'—');
     put('blank','暫時無法確認帳號或回合資料，將自動重試。');put('stamp','更新失敗');$('stamp').className='status bad';
   }finally{busy=false}
 }

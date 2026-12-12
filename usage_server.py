@@ -98,6 +98,24 @@ def near_floor(limits, remaining):
     return "remaining_floor" in limits and remaining <= limits["remaining_floor"] + SERIALIZE_MARGIN_POINTS
 
 
+def budget_remaining(db, account, session, encoded, limits, remaining):
+    """Count observed refills since the first grant against a window-bound task's original floor."""
+    if "window_reset" not in limits:
+        return remaining
+    start = db.execute("SELECT MIN(started_at) FROM batches WHERE account=? AND session=? AND task_limits=?",
+                       (account, session, encoded)).fetchone()[0]
+    if start is None:
+        return remaining
+    restored, crossed = db.execute("SELECT COALESCE(SUM(refill_points),0),COUNT(reset_id) FROM quota_events "
+                                   "WHERE account=? AND observed_at>=?", (account, start)).fetchone()
+    if crossed:
+        # The task could have started after the marker moved, before the usage drop arrived.
+        return 0
+    pending = db.execute("SELECT b.used_before-p.used FROM quota_pending p JOIN reset_baselines b USING(account) "
+                         "WHERE p.account=? AND p.kind='quota_refill' AND p.observed_at>=?", (account, start)).fetchone()
+    return max(0, remaining - restored - (pending[0] if pending else 0))
+
+
 def utc(epoch):
     return datetime.fromtimestamp(epoch, timezone.utc).isoformat(timespec="milliseconds")
 
@@ -213,7 +231,7 @@ class Monitor:
             return max(1, self.retry_after - time.monotonic())
         if self.snapshot:
             reset = self.snapshot[0]["resets_at"]
-            if reset and -120 <= reset - time.time() <= 60:
+            if self.snapshot[0]["quota_pending"] or (reset and -120 <= reset - time.time() <= 60):
                 return 2
         if self.reset_waiters or (self.last_interest is not None and time.monotonic() - self.last_interest < 60):
             return 12
@@ -310,7 +328,7 @@ class Monitor:
                      "ordinary_usage_allowed": result.get("ordinaryUsageAllowed"),
                      "upstream_read_count_since_start": self.reads}
             sessions = None
-            event = latest = None
+            event = latest = change = pending = None
             if account:
                 with closing(sqlite3.connect(self.history)) as db, db:
                     db.execute("INSERT INTO samples VALUES (?,?,?,?)",
@@ -319,16 +337,18 @@ class Monitor:
                         sessions = self.sessions(db, now_wall, account)
                     except sqlite3.Error:
                         pass
-                    event = reset_monitor.observe(db, account, usage, now_wall)
-                    if event:
-                        self.delivery.observe(db, account, event)
-                    latest = event or reset_monitor.read_events(db, account)
+                    event, pending = reset_monitor.observe(db, account, usage, now_wall)
+                    latest = reset_monitor.read_events(db, account)
+                    change = event or reset_monitor.read_events(db, account, all_changes=True)
+                    if event and event["reset_id"] is not None:
+                        self.delivery.observe(db, account, latest)
             account_changed = account != self.account
             usage.update(latest_reset=latest, reset_cursor=latest["id"] if latest else 0)
+            usage.update(latest_quota_event=change, quota_cursor=change["id"] if change else 0, quota_pending=pending)
             self.account = account
             self.delivery.account = account
             self.snapshot = (usage, sessions)
-            ttl = self.cache_seconds
+            ttl = min(2, self.cache_seconds) if pending else self.cache_seconds
             if weekly.get("resetsAt") is not None:
                 ttl = min(ttl, max(0, weekly["resetsAt"] - now_wall))
             self.last_read = time.monotonic()
@@ -345,7 +365,8 @@ class Monitor:
             self.retry_after = time.monotonic() + min(300, max(15, self.cache_seconds) * 2**min(self.failures - 1, 5))
             raise
 
-    def resets(self, after, wait):
+    def resets(self, after, wait, *, all_changes=False):
+        cursor_key = "quota_cursor" if all_changes else "reset_cursor"
         end = time.monotonic() + wait
         with self.changed:
             self.refresh()
@@ -358,11 +379,11 @@ class Monitor:
             try:
                 while self.account_generation == generation:
                     with closing(sqlite3.connect(self.history)) as db:
-                        events = reset_monitor.read_events(db, account, after)
+                        events = reset_monitor.read_events(db, account, after, all_changes=all_changes)
                     remaining = end - time.monotonic()
                     if events or remaining <= 0 or self.poll_stop.is_set():
                         return 200, {"events": events, "cursor": events[-1]["id"] if events else after,
-                                     "latest_cursor": self.snapshot[0]["reset_cursor"]}
+                                     "latest_cursor": self.snapshot[0][cursor_key]}
                     self.changed.wait(remaining)
                 return 409, {"error": "account_changed"}
             finally:
@@ -387,6 +408,8 @@ class Monitor:
             if generation != self.account_generation or self.failures:
                 raise RuntimeError("account changed")
         return {**result, "quota_at": usage["fetched_at"],
+                "latest_quota_event": usage["latest_quota_event"], "quota_cursor": usage["quota_cursor"],
+                "quota_pending": usage["quota_pending"], "resets_at": usage["resets_at"],
                 "weekly_remaining_percent": usage["weekly_remaining_percent"]}
 
     def read(self, path):
@@ -434,7 +457,8 @@ class Monitor:
                 db.execute("UPDATE batches SET finished_at=?,finish_reason='finished_batch' WHERE session=? AND batch=?",
                            (time.time(), session, batch))
                 remaining = self.snapshot[0]["weekly_remaining_percent"] if self.snapshot else 0
-                if exclusive or near_floor(json.loads(saved or "{}"), remaining):
+                limits = json.loads(saved or "{}")
+                if exclusive or near_floor(limits, budget_remaining(db, account, session, saved, limits, remaining)):
                     self.reuse_until = 0
                 if account in self.recheck_after_drain and not db.execute(
                     "SELECT 1 FROM batches WHERE account=? AND finished_at IS NULL LIMIT 1", (account,)
@@ -452,10 +476,11 @@ class Monitor:
                 owner = db.execute("SELECT account,task_limits FROM batches WHERE session=? AND batch=?",
                                    (session, batch)).fetchone()
             account = owner[0] if owner else self.account
-            details = {"latest_reset": None, "reset_cursor": 0}
+            details = {"latest_reset": None, "reset_cursor": 0, "latest_quota_event": None, "quota_cursor": 0,
+                       "quota_pending": None}
             if account and account == self.account and self.snapshot:
                 usage = self.snapshot[0]
-                details.update(latest_reset=usage["latest_reset"], reset_cursor=usage["reset_cursor"])
+                details.update({key: usage[key] for key in details})
             result.update(details)
             if account and account == self.account and path == "/acquire":
                 saved_limits = json.loads(owner[1]) if owner and owner[1] else limits
@@ -511,9 +536,12 @@ class Monitor:
                 if type(observed_reset) is not int:
                     raise RuntimeError("weekly reset unavailable")
                 # Small timestamp adjustments can refer to the very same window.
-                if abs(limits["window_reset"] - observed_reset) > 60:
+                if abs(limits["window_reset"] - observed_reset) > reset_monitor.DRIFT:
                     reason = "window_changed"
-            if not reason and remaining <= limits.get("remaining_floor", -1):
+            available = budget_remaining(db, self.account, session, encoded, limits, remaining)
+            if available != remaining:
+                info["effective_remaining_percent"] = available
+            if not reason and available <= limits.get("remaining_floor", -1):
                 reason = "weekly_floor"
             if not reason and usage["ordinary_usage_allowed"] is not True:
                 reason = "ordinary_usage_unavailable"
@@ -522,10 +550,15 @@ class Monitor:
             if existing:
                 return {**info, "decision": "grant", "exclusive": bool(existing[1]), "replayed": True,
                         "lifetime": lifetime}
-            exclusive = near_floor(limits, remaining)
+            exclusive = near_floor(limits, available)
             active = db.execute("SELECT session,exclusive,task_limits FROM batches "
                                 "WHERE account=? AND finished_at IS NULL", (self.account,)).fetchall()
-            holder_near_floor = any(x or near_floor(json.loads(saved or "{}"), remaining) for _, x, saved in active)
+            holder_near_floor = False
+            for holder, locked, saved in active:
+                bound = json.loads(saved or "{}")
+                if locked or near_floor(bound, budget_remaining(db, self.account, holder, saved, bound, remaining)):
+                    holder_near_floor = True
+                    break
             drain = bool(active) and (exclusive or holder_near_floor)
             if drain:
                 self.recheck_after_drain.add(self.account)
@@ -566,7 +599,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if url.path == "/runtime":
                 status, body = 200, self.server.monitor.runtime_view()
-            elif url.path == "/resets":
+            elif url.path in ("/resets", "/quota-events"):
                 params = parse_qs(url.query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
                 if params.keys() - {"after", "wait"} or any(len(v) != 1 for v in params.values()):
                     raise ValueError("expected one after and one wait parameter")
@@ -574,7 +607,7 @@ class Handler(BaseHTTPRequestHandler):
                 wait = float(params.get("wait", ["0"])[0])
                 if not 0 <= after < 2**63 or not math.isfinite(wait) or wait < 0:
                     raise ValueError("invalid reset cursor or wait")
-                status, body = self.server.monitor.resets(after, min(wait, 45))
+                status, body = self.server.monitor.resets(after, min(wait, 45), all_changes=url.path == "/quota-events")
             elif url.path.startswith("/reset/"):
                 status, body = self.server.monitor.delivery_request(self.path, None)
             elif self.path in {"/usage", "/sessions", "/history", "/coordination"}:
