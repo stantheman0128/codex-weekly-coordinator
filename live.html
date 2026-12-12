@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>執行中的回合 · Weekly Coordinator</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f3f6f7;color:#192e38;font:14px/1.55 "Segoe UI","Microsoft JhengHei",sans-serif;font-variant-numeric:tabular-nums}
+nav{background:#132f39;color:#fff}
+main,.nav{max-width:1560px;margin:auto;padding:0 4vw}
+.nav,.flex,.tools,.tabs,.brand{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.nav,.flex,.tools{justify-content:space-between}
+.nav{min-height:64px;padding-top:10px;padding-bottom:10px}
+.brand{letter-spacing:.3px;font-weight:600;font-size:16px}
+.brand svg{color:#55dec0}
+.nav small{color:#b0cacf}
+header{margin:34px 0 22px}
+h1{font-size:30px;letter-spacing:-.6px;margin:0}
+p{margin:5px 0;color:#57707b}
+a{color:#146965}button,input{font:inherit;color:inherit;border:1px solid #d5e0e3;background:white;border-radius:8px;padding:8px 12px}
+button{cursor:pointer}button:hover{background:#edf6f6}
+.status{border:1px solid #b5dfd2;color:#086859;background:#e6f8ef;border-radius:20px;padding:6px 12px;font-weight:600}
+.bad{background:#fff0e0;color:#995206;border-color:#ffd998}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
+.stats article,.panel{border-radius:13px;background:white;border:1px solid #dce6e9}
+article{padding:17px 21px}
+article strong{font-size:32px;line-height:1.4;display:block;letter-spacing:-.8px}
+article:first-child strong,.fast{color:#08755f}
+article small,small{color:#637c87;font-weight:400;font-size:12px}
+.panel{margin-top:22px;overflow:hidden}
+.tools{padding:16px 18px;gap:8px}
+.tabs{gap:4px;background:#eff3f4;border-radius:9px;padding:4px}
+.tabs button{border:none;background:transparent;color:#506875;padding:6px 12px}
+.tabs button[aria-pressed=true]{background:#fff;color:#183740;box-shadow:0 1px 4px #29474e18;font-weight:600}
+input{width:min(290px,100%)}.scroller{overflow:auto}
+table{width:100%;border-collapse:collapse;text-align:left;white-space:nowrap}
+th,td{border-top:1px solid #e3ebee;padding:13px 14px}
+th{background:#f7f9fa;color:#536b78;font-weight:500;font-size:13px}
+th:first-child,td:first-child{padding-left:21px}
+td:last-child,th:last-child{text-align:right;padding-right:21px}
+td small{display:block;margin-top:3px}
+tr.agent{background:#fafcfc}
+tr.item:hover{background:#f2f9f8}
+.label{display:block;text-align:left;font-weight:600;white-space:normal;overflow-wrap:anywhere;max-width:320px;min-width:180px;background:none;border:0;padding:0}
+.label:hover{color:#08755f;background:transparent}
+.arrow{display:inline-block;width:18px;color:#538087}
+.badge{display:inline-block;background:#edf2f5;color:#576d78;font-size:12px;font-weight:600;padding:3px 9px;border-radius:6px}
+.active,.fast{color:#006854;background:#daf5ec}
+.unknown,.quiet{color:#986011;background:#fff1d7}
+.extra td{background:#eef5f6;text-align:left;padding:16px 24px;white-space:normal}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(255px,1fr));gap:12px;overflow-wrap:anywhere;font-size:13px}
+.facts small{display:block;margin-bottom:3px}
+#blank{padding:30px;text-align:center}
+footer{margin:18px 0 38px;font-size:13px}
+#error{color:#a24e14}
+@media(max-width:850px){.stats{grid-template-columns:repeat(2,1fr);gap:9px}article{padding:12px}.nav small{display:none}h1{font-size:24px}.tools{padding:10px}header{margin-top:20px}.tabs button{padding:6px 8px}td,th{padding:11px}}
+</style>
+</head>
+<body>
+<nav><div class="nav"><div class="brand"><svg width="30" height="26" viewBox="0 0 30 26" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 14h5l4-10 6 18 4-12 3 4h4"/></svg>Weekly Coordinator</div>
+<small>本機監測　／　台北時間 UTC+8</small></div></nav>
+<main>
+<header class="flex"><div><h1>Session 執行狀態</h1><p>主聊天與子代理分開計算。點選名稱可查看回合紀錄、時間與儲存設定。</p></div>
+<div class="flex"><span class="status" id="stamp" role="status">讀取中…</span><button id="reload">立即更新</button></div></header>
+<div class="stats">
+<article>執行中主聊天<strong id="roots">—</strong><small>最近 5 分鐘有活動</small></article>
+<article>執行中子代理<strong id="agents">—</strong><small id="quiet">待確認 —</small></article>
+<article>執行中已請求 Fast<strong id="fast">—</strong><small id="missing">依本回合紀錄</small></article>
+<article>Weekly 剩餘<strong id="quota">—</strong><small id="quotaTime">帳號共用</small></article>
+</div>
+<p id="error" role="alert"></p>
+<section class="panel">
+<div class="tools"><div class="tabs" id="tabs"><button data-mode="active" aria-pressed="true">執行中</button><button data-mode="recent" aria-pressed="false">最近 24 小時</button><button data-mode="unknown" aria-pressed="false">待確認</button></div>
+<input id="query" type="search" placeholder="搜尋聊天、代理、模型或 ID" aria-label="搜尋聊天、代理、模型或 ID"></div>
+<div class="scroller"><table><thead><tr><th>聊天 / 代理</th><th>狀態</th><th>回合開始</th><th>模型</th><th>推理強度</th><th>速度請求</th><th>累計 tokens</th></tr></thead><tbody id="rows"></tbody></table></div>
+<div id="blank">正在取得回合資料…</div>
+</section>
+<footer><p>每 3 秒更新。Fast 表示本回合的本機請求紀錄為 priority 或 fast，後端實際處理速度與扣額無法從此紀錄確認。缺少本回合紀錄時顯示「未知」。</p>
+<p>「執行中」也包含正在等待工具的回合。超過 5 分鐘沒有新活動時，列為「待確認」。主聊天與子代理的 tokens 各自累計，未重複加總。</p>
+<p><a href="/runtime">回合 JSON</a>　·　<a href="/coordination">批次許可</a>　·　<a href="/usage">Weekly 用量</a></p></footer>
+</main>
+<script>
+const $=id=>document.getElementById(id), put=(id,value)=>$(id).textContent=value;
+const stamp=t=>t?new Date(Date.parse(t)+28800000).toISOString().slice(5,19).replace('T',' '):'—';
+const states={active:'執行中',quiet:'待確認',completed:'已完成',failed:'失敗',interrupted:'已中斷',archived:'已封存',unknown:'無回合資料'};
+const speeds={standard:'Standard',fast:'⚡ Fast',ultrafast:'⚡ Ultrafast',unknown:'未知'};
+const sources={request:'請求紀錄',feedback_tags:'回合標籤',turn_context:'回合設定'};
+let data=null,mode='active',busy=false;
+const expanded=new Set();
+function node(parent,tag,value,cls){
+  const e=document.createElement(tag);e.textContent=value??'';if(cls)e.className=cls;parent.append(e);return e;
+}
+function row(r,depth){
+  const tr=node($('rows'),'tr','',depth?'item agent':'item'), cell=()=>node(tr,'td');
+  const left=cell();left.style.paddingLeft=(21+Math.min(5,depth)*18)+'px';
+  const opened=expanded.has(r.session);
+  const b=node(left,'button','','label');b.setAttribute('aria-expanded',String(opened));
+  node(b,'span',opened?'▾':'▸','arrow');node(b,'span',(r.is_agent?'↳ ':'')+r.name);
+  node(left,'small',(r.is_agent?'子代理':'主聊天')+' · '+r.session.slice(0,12));
+  b.onclick=()=>{opened?expanded.delete(r.session):expanded.add(r.session);render()};
+  const state=cell();node(state,'span',states[r.activity]||r.activity,'badge '+r.activity);
+  if(r.permit_started_at)node(state,'small','持有許可');
+  const start=cell();node(start,'span',stamp(r.started_at));if(r.completed_at)node(start,'small','結束 '+stamp(r.completed_at));
+  const model=cell();node(model,'span',r.model||'未知');node(model,'small',sources[r.source]||'缺少紀錄');
+  const effort=cell();node(effort,'span',r.reasoning_effort||'未知');
+  if(r.reasoning_effort&&r.saved_effort&&r.saved_effort!==r.reasoning_effort)node(effort,'small','儲存值 '+r.saved_effort);
+  const tier=cell();node(tier,'span',speeds[r.speed],'badge '+r.speed);node(tier,'small',r.speed_observed_at?stamp(r.speed_observed_at):'無速度標籤');
+  cell().textContent=r.total_tokens?.toLocaleString('en-US')??'—';
+  if(opened){
+    const td=node(node($('rows'),'tr','','extra'),'td');td.colSpan=7;
+    const facts=node(td,'div','','facts');
+    for(const [k,v] of [['聊天建立',stamp(r.created_at)],['協調器首次觀察',stamp(r.first_observed_at)],['目前批次許可開始',stamp(r.permit_started_at)],['模型與推理紀錄',stamp(r.observed_at)],['本機速度欄位',r.service_tier],['儲存設定',[r.saved_model,r.saved_effort].filter(Boolean).join(' · ')],['Session ID',r.session],['Turn ID',r.turn_id],['父聊天 ID',r.parent]]){
+      const box=node(facts,'div');node(box,'small',k);node(box,'span',v||'—')
+    }
+  }
+}
+function render(){
+  if(!data)return;
+  const all=data.sessions, active=all.filter(r=>r.activity==='active'), q=$('query').value.trim().toLowerCase();
+  put('roots',active.filter(r=>!r.is_agent).length);put('agents',active.filter(r=>r.is_agent).length);
+  put('quiet','待確認 '+all.filter(r=>r.activity==='quiet').length+' 個回合');
+  put('fast',active.filter(r=>['fast','ultrafast'].includes(r.speed)).length+' / '+active.length);
+  put('missing','速度未知 '+active.filter(r=>r.speed==='unknown').length+' 個');
+  put('quota',data.weekly_remaining_percent+'%');put('quotaTime','取樣 '+stamp(data.quota_at));
+  const byId=new Map(all.map(r=>[r.session,r])),children=new Map(),ids=new Set();
+  for(const r of all){
+    if(!children.has(r.parent))children.set(r.parent,[]);children.get(r.parent).push(r);
+    if(mode==='active'&&r.activity!=='active')continue;
+    if(mode==='unknown'&&r.activity!=='quiet'&&!(r.activity==='active'&&(!r.model||!r.reasoning_effort||r.speed==='unknown')))continue;
+    if(![r.name,r.model,r.session,r.turn_id,r.parent,r.reasoning_effort,r.speed].join(' ').toLowerCase().includes(q))continue;
+    for(let a=r;a&&!ids.has(a.session);a=byId.get(a.parent))ids.add(a.session);
+  }
+  $('rows').replaceChildren();
+  function draw(r,depth){if(!ids.delete(r.session))return;row(r,depth);for(const c of children.get(r.session)||[])draw(c,depth+1)}
+  for(const r of all)if(!byId.has(r.parent))draw(r,0);
+  for(const r of all)draw(r,0);
+  $('blank').hidden=$('rows').children.length>0;
+  put('blank',mode==='active'&&!q?'目前沒有近期活動中的回合，可切換到「最近 24 小時」。':'沒有符合的回合。');
+}
+async function update(){
+  if(busy)return;busy=true;
+  try{
+    const response=await fetch('/runtime',{cache:'no-store',signal:AbortSignal.timeout(12000)});
+    if(!response.ok)throw new Error();
+    data=await response.json();render();
+    put('stamp','●  '+stamp(data.sampled_at)+' 更新');$('stamp').className='status';
+    put('error',data.warnings.length?'部分本機紀錄無法讀取，速度資訊可能不完整。':'');
+  }catch{
+    data=null;$('rows').replaceChildren();$('blank').hidden=false;
+    for(const id of ['roots','agents','quiet','fast','missing','quota','quotaTime'])put(id,'—');
+    put('blank','暫時無法確認帳號或回合資料，將自動重試。');put('stamp','更新失敗');$('stamp').className='status bad';
+  }finally{busy=false}
+}
+for(const b of $('tabs').children)b.onclick=()=>{mode=b.dataset.mode;for(const t of $('tabs').children)t.setAttribute('aria-pressed',String(t===b));render()};
+$('query').oninput=render;$('reload').onclick=update;
+setInterval(()=>{if(!document.hidden)update()},3000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)update()});update();
+</script></body></html>

@@ -21,6 +21,7 @@ from xml.etree import ElementTree
 
 import reset_monitor
 from reset_delivery import ResetDelivery
+from session_runtime import Runtime
 
 SERIALIZE_MARGIN_POINTS = 5
 
@@ -157,6 +158,7 @@ class Monitor:
     def __init__(self, cache_seconds, history):
         self.cache_seconds = cache_seconds
         self.history = history
+        self.runtime = Runtime(history)
         self.codex = Codex()
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
@@ -373,6 +375,20 @@ class Monitor:
                 raise RuntimeError("account unavailable")
             return self.delivery.handle(path, data, self.account)
 
+    def runtime_view(self):
+        # Only the regular quota poller contacts Codex. A browser refresh is a local read.
+        with self.lock:
+            if not self.account or self.failures or not self.snapshot:
+                raise RuntimeError("account unavailable")
+            account, generation = self.account, self.account_generation
+            usage = self.snapshot[0]
+        result = self.runtime.read(account)
+        with self.lock:
+            if generation != self.account_generation or self.failures:
+                raise RuntimeError("account changed")
+        return {**result, "quota_at": usage["fetched_at"],
+                "weekly_remaining_percent": usage["weekly_remaining_percent"]}
+
     def read(self, path):
         with self.lock:
             self.refresh()
@@ -536,7 +552,21 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             url = urlsplit(self.path)
-            if url.path == "/resets":
+            if url.path in ("/", "/live"):
+                data = Path(__file__).with_name("live.html").read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Security-Policy", "default-src 'none'; connect-src 'self'; "
+                                 "script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'; "
+                                 "base-uri 'none'; form-action 'none'")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if url.path == "/runtime":
+                status, body = 200, self.server.monitor.runtime_view()
+            elif url.path == "/resets":
                 params = parse_qs(url.query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
                 if params.keys() - {"after", "wait"} or any(len(v) != 1 for v in params.values()):
                     raise ValueError("expected one after and one wait parameter")

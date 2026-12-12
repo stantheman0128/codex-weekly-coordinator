@@ -9,12 +9,19 @@ Use Python 3.11+ with `python.exe` on PATH and a Codex CLI signed in to the Chat
 ```powershell
 $installDir = Join-Path $env:LOCALAPPDATA 'CodexWeeklyCoordinator'
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
-$files = 'usage_server.py', 'reset_monitor.py', 'reset_delivery.py', 'codex_notify.py', 'start-coordinator.ps1'
+$files = 'usage_server.py', 'reset_monitor.py', 'reset_delivery.py', 'codex_notify.py', 'start-coordinator.ps1', 'session_runtime.py', 'live.html'
 Copy-Item -LiteralPath $files -Destination $installDir
 & "$installDir/start-coordinator.ps1"
 ```
 
 The starter returns the current coordination status. Sessions on this machine reach the same service at `http://127.0.0.1:48761`. The starter launches it on demand and reuses an existing healthy instance. After a reboot, the next invocation starts it again.
+
+## Live sessions
+
+Open [the live dashboard](http://127.0.0.1:48761/live) or read [GET /runtime](http://127.0.0.1:48761/runtime).
+The visible page refreshes every three seconds. Runtime queries read local SQLite metadata and share a one-second cache. They reuse the coordinator's account reading without polling the provider. The view covers sessions updated within 24 hours, current permit holders and their identifiable ancestors on the same account. Recent history shows the latest turn per session. Opening a name reveals the thread creation time, first observation by this installation, permit start, and separate turn ID. The API uses UTC and the page displays Taipei time.
+
+Model and reasoning effort prefer same-turn request metadata, then feedback tags, then a matching local turn context. The saved picker settings are separate. A speed of `fast` means the matching local turn requested priority. This is not a server-side receipt or a billing record. The dashboard shows the evidence time and leaves missing speeds unknown. An in-progress turn with no signs of activity for five minutes is marked quiet. This status never releases permits or restarts work. Local metadata formats can change with Codex versions. Restrict the listener to loopback because the dashboard includes chat names and IDs.
 
 ## Give Codex the rule
 
