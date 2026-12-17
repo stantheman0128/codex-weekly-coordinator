@@ -20,6 +20,9 @@ def readonly(path):
 
 def transcript(home, path):
     if path:
+        # State can mix extended and ordinary Windows drive paths in one account.
+        if os.name == "nt" and re.match(r"^\\\\\?\\[A-Za-z]:\\", str(path)):
+            path = str(path)[4:]
         file = Path(path).resolve()
         if file.suffix == ".jsonl" and any(file.is_relative_to((home / part).resolve())
                                           for part in ("sessions", "archived_sessions")):

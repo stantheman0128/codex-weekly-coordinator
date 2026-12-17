@@ -50,6 +50,33 @@ See [the Traditional Chinese guide](批次協調.md) for request examples and re
 - `GET /sessions` reports local token counters for sessions associated with the account and updated in the last 24 hours. `GET /history` shows quota samples actually collected in the last 24 hours.
 - `GET /coordination` returns the snapshot, cache duration, serialization margin, boot-recovery status and active batches. The service stores its grant history in `%LOCALAPPDATA%\CodexWeeklyCoordinator\usage-history.sqlite`. Codex contacts its provider for quota readings.
 
+### Self-service lookup
+
+Ask a session with the updated rules to report this week's usage including subagents. In a Codex PowerShell tool call, run
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:48761/usage/self?session=$env:CODEX_THREAD_ID"
+```
+
+Append `&period=previous` for the prior observed window. The session ID selects a thread on this trusted local machine. It does not authenticate the caller. The endpoint checks the shared quota snapshot and returns the last indexed report. On HTTP 202 retry after five seconds for up to 90 seconds. A missing record is unknown. HTTP 404 means prior data is unavailable and 503 indicates a service or account problem.
+
+Compare `own` with `family` (this thread plus all indexed descendants, even when querying a child). Never add these totals together. `estimated_pp` covers attributed account changes. `provisional_pp` scores `pending_tokens` after the latest change or gap and may be revised or discarded. Both are estimates in percentage points and return null before calibration. After downtime, matching local quota records can refine an already confirmed reset boundary for reporting only. Check `recovered_samples`, the sample time and any warnings.
+
+### Service health
+
+The Windows starter launches a supervisor. [GET /health](http://127.0.0.1:48761/health) reports worker health, provider readiness and index readiness separately. The supervisor probes its own child every ten seconds with a five-second timeout. It replaces that child after six consecutive failed checks or an abnormal exit, with retries spaced up to a minute apart. Sign-in errors alone do not trigger a restart. To stop intentionally, stop the matching supervisor first, then its server. Existing standalone processes need a one-time restart via the starter to enable supervision.
+
+### Per-session weekly percentage points
+
+Open [Weekly estimates](http://127.0.0.1:48761/live#attribution) or read [GET /attribution](http://127.0.0.1:48761/attribution). HTTP 202 means the first report is being built. The dashboard shows the current and previous observed windows, capped at 14 days. The API lists them oldest first. Check the displayed sampling time, `pending_rollouts`, and `warnings` before using a report. Estimates can change as more records arrive.
+
+* `own` counts just this thread. A root's `family` includes its descendants. Sum either all own rows or just the families. Reasoning is part of output. Profiles include model, effort and locally recorded request tier when available. Tier labels expire from local logs and can be unknown.
+* `observed_pp` is the sum of visible increases in account usage. The coordinator uses the token activity between increases. It leaves the first increment after startup, a sampling gap over three minutes, a refill or a reset unassigned. No points are assigned for work after the last observed increment until another one arrives.
+* After eight usable intervals, a nonnegative ridge regression estimates consumption from fresh input, cached input and output, with extra terms for sufficiently frequent model, effort and tier labels. Scores are capped at each interval's observed change. Unexplained points remain in `unassigned_pp`. `solo_pp` and `overlap_pp` split an estimate by whether other local threads contributed in the same interval.
+* These are local estimates. Other devices, missing files, integer rounding, delayed reporting and changing pricing can all distort attribution. Even a single active local thread does not establish ownership of an account change. No estimate changes a permit, task budget, or notification.
+
+The background worker reads local Codex records incrementally and refreshes about every 30 seconds after backfill. It adds no upstream quota requests. A separate SQLite file next to the history database (`.attribution.sqlite` suffix) caches account and thread IDs, offsets, response IDs, request metadata and token counts. It stores no conversation text. Keep this file private.
+
 ### Weekly reset notifications
 
 While the service is running, one background worker checks the account roughly every 60 seconds when idle, every 12 seconds during coordinated activity or a long poll, and every 2 seconds from one minute before the predicted reset through two minutes after. Foreground reads also contribute fresh observations. Provider failures back off from at least 15 seconds up to five minutes. These intervals govern local checks. The provider controls when updated usage becomes visible.

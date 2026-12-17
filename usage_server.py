@@ -22,6 +22,7 @@ from xml.etree import ElementTree
 import reset_monitor
 from reset_delivery import ResetDelivery
 from session_runtime import Runtime
+from attribution import Attribution
 
 SERIALIZE_MARGIN_POINTS = 5
 
@@ -130,7 +131,9 @@ class Codex:
         self.process.stdin.flush()
 
     def receive(self, request_id):
-        for line in self.process.stdout:
+        for line in iter(lambda: self.process.stdout.readline(2**20), ""):
+            if not line.endswith("\n"):
+                raise RuntimeError("oversized or truncated provider frame")
             message = json.loads(line)
             if message.get("id") == request_id:
                 if "error" in message:
@@ -177,6 +180,7 @@ class Monitor:
         self.cache_seconds = cache_seconds
         self.history = history
         self.runtime = Runtime(history)
+        self.attribution = Attribution(self)
         self.codex = Codex()
         self.lock = threading.RLock()
         self.changed = threading.Condition(self.lock)
@@ -276,12 +280,28 @@ class Monitor:
 
     def stop_polling(self):
         self.poll_stop.set()
+        self.attribution.wake.set()
         self.poll_wake.set()
         with self.changed:
             self.changed.notify_all()
         if self.poll_thread:
             self.poll_thread.join()
+        if self.attribution.thread:
+            self.attribution.thread.join(timeout=3)
         self.delivery.stop()
+
+    def health(self):
+        # Independent of upstream authentication and normal quota backoff.
+        with self.lock:
+            workers = {"quota": self.poll_thread, "delivery": self.delivery.worker,
+                       "attribution": self.attribution.thread}
+            alive = {name: bool(t and t.is_alive()) for name, t in workers.items()}
+            alive["attribution"] &= time.monotonic()-self.attribution.progress < 300
+            alive["attribution"] &= self.attribution.memory_failures < 3
+            return dict(pid=os.getpid(), healthy=all(alive.values()), workers=alive,
+                        provider_ready=bool(self.account and not self.failures),
+                        attribution_ready=bool(self.attribution.data and
+                                               self.attribution.generation == self.account_generation))
 
     def sessions(self, db, now, account):
         home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
@@ -597,7 +617,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(data)
                 return
-            if url.path == "/runtime":
+            if self.path == "/health":
+                body = self.server.monitor.health()
+                status = 200 if body["healthy"] else 503
+            elif url.path == "/usage/self":
+                params = parse_qs(url.query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+                sid = params.get("session", [""])[0]
+                period = params.get("period", ["current"])[0]
+                if (params.keys() - {"session","period"} or any(len(v) != 1 for v in params.values())
+                        or str(UUID(sid)) != sid.lower() or period not in ("current","previous")):
+                    raise ValueError("expected session UUID and current or previous period")
+                status, body = self.server.monitor.attribution.self_usage(sid.lower(), period)
+            elif self.path == "/attribution":
+                status, body = self.server.monitor.attribution.read()
+            elif url.path == "/runtime":
                 status, body = 200, self.server.monitor.runtime_view()
             elif url.path in ("/resets", "/quota-events"):
                 params = parse_qs(url.query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
@@ -687,6 +720,27 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     request_queue_size = 128
 
+    def __init__(self, *args, **kwargs):
+        self.slots = threading.BoundedSemaphore(64)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            request.settimeout(15)
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -710,6 +764,7 @@ if __name__ == "__main__":
                 server.server_activate()
                 print("BOUND", flush=True)
             server.monitor.start_polling()
+            server.monitor.attribution.start()
             server.serve_forever()
         finally:
             server.monitor.stop_polling()

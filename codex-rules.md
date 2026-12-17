@@ -5,6 +5,17 @@ http://127.0.0.1:48761. Finish earlier when the task is complete.
 If the service is offline, run the following in PowerShell and retry:
 `& "$env:LOCALAPPDATA/CodexWeeklyCoordinator/start-coordinator.ps1"`.
 
+- For this session's Weekly use, read `GET /usage/self?session=<CODEX_THREAD_ID>`
+  with this thread's actual UUID from the environment. Append `&period=previous`
+  for the prior window. In PowerShell use
+  `Invoke-RestMethod "http://127.0.0.1:48761/usage/self?session=$env:CODEX_THREAD_ID"`.
+  Report `own` for this thread and `family` including all indexed descendants once.
+  Give tokens, `estimated_pp` for observed drops, and separately `provisional_pp`
+  for pending tokens since the last change. Both pp values are estimates.
+  Check the window, sample time, warnings and pending rollouts. On HTTP 202
+  retry after 5 seconds for up to 90 seconds. Missing ID, stale or unavailable
+  estimates are unknown. Never use them for admission or change an allowance.
+
 Before each bounded, independently finishable batch, POST JSON to `/acquire`
 at the same base URL (Content-Type: application/json), with `session` set to this
 thread's CODEX_THREAD_ID (or one stable UUID if unavailable) and `batch` to a new UUID. Include a `limits` object:

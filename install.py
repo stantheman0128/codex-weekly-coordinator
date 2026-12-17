@@ -10,8 +10,8 @@ import tempfile
 
 
 SOURCE = Path(__file__).resolve().parent
-FILES = ("usage_server.py", "reset_monitor.py", "reset_delivery.py", "codex_notify.py",
-         "start-coordinator.ps1", "session_runtime.py", "live.html")
+FILES = ("usage_server.py", "supervisor.py", "reset_monitor.py", "reset_delivery.py", "codex_notify.py",
+         "start-coordinator.ps1", "session_runtime.py", "attribution.py", "live.html")
 START = "<!-- codex-weekly-coordinator:start -->"
 END = "<!-- codex-weekly-coordinator:end -->"
 

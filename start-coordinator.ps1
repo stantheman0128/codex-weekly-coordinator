@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $baseUri = 'http://127.0.0.1:48761'
 $port = 48761
 $dataDir = Join-Path $env:LOCALAPPDATA 'CodexWeeklyCoordinator'
-$serverScript = Join-Path $PSScriptRoot 'usage_server.py'
+$serverScript = Join-Path $PSScriptRoot 'supervisor.py'
 $historyPath = Join-Path $dataDir 'usage-history.sqlite'
 $errorLog = Join-Path $dataDir 'server.stderr.log'
 
@@ -45,7 +45,7 @@ try {
     if (-not $held) { throw 'Timed out waiting for another coordinator starter. Retry shortly.' }
     if (-not (Test-CoordinatorListener)) {
         if (-not (Test-Path -LiteralPath $serverScript -PathType Leaf)) {
-            throw "Missing $serverScript. Install usage_server.py alongside this starter."
+            throw "Missing $serverScript. Install the supervisor alongside this starter."
         }
         $python = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $python) { throw 'Install Python 3.11+ and make python.exe available on PATH.' }

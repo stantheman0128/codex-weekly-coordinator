@@ -78,6 +78,14 @@ footer{margin:18px 0 38px;font-size:13px}
 <div class="scroller"><table><thead><tr><th>聊天 / 代理</th><th>狀態</th><th>回合開始</th><th>模型</th><th>推理強度</th><th>速度請求</th><th>累計 tokens</th></tr></thead><tbody id="rows"></tbody></table></div>
 <div id="blank">正在取得回合資料…</div>
 </section>
+<section class="panel" id="attribution">
+<div class="tools"><strong>Weekly 用量分攤估算</strong>
+<div class="tabs" id="periods"><button aria-pressed="true">本期</button><button aria-pressed="false">上期</button></div>
+<a href="/attribution">分攤 JSON</a></div>
+<div style="padding:0 18px 14px"><p id="accountDrop">正在讀取用量…</p>
+<small>pp 為帳號 Weekly 的百分點。依本機 token 紀錄估算，其他裝置與回報延遲可能影響結果。點主聊天可展開子代理，合計已含子代理。</small></div>
+<div class="scroller"><table><thead><tr><th>工作</th><th>自身 pp</th><th>含子代理 pp</th><th>所選期間 tokens</th><th>快取輸入</th><th>非快取輸入</th><th>輸出</th></tr></thead><tbody id="shares"></tbody></table></div>
+</section>
 <footer><p>每 3 秒更新。Fast 表示本回合的本機請求紀錄為 priority 或 fast，後端實際處理速度與扣額無法從此紀錄確認。缺少本回合紀錄時顯示「未知」。</p>
 <p>「執行中」也包含正在等待工具的回合。超過 5 分鐘沒有新活動時，列為「待確認」。主聊天與子代理的 tokens 各自累計，未重複加總。</p>
 <p><a href="/runtime">回合 JSON</a>　·　<a href="/coordination">批次許可</a>　·　<a href="/usage">Weekly 用量</a></p></footer>
@@ -95,6 +103,52 @@ const expanded=new Set();
 function node(parent,tag,value,cls){
   const e=document.createElement(tag);e.textContent=value??'';if(cls)e.className=cls;parent.append(e);return e;
 }
+let report=null,period=0;
+const groups=new Set();
+function drawShares(){
+  $('shares').replaceChildren();
+  const w=report?.windows.at(-1-period);
+  if(!w){put('accountDrop','此期間沒有可用紀錄');return}
+  const pp=n=>report.calibrated?n.toFixed(2):'—';
+  put('accountDrop',stamp(w.start)+' 至 '+stamp(w.end)+'　帳號下降 '+w.observed_pp+' pp　未分配 '+w.unassigned_pp.toFixed(2)+' pp'
+    +(report.calibrated?'　校準區間 '+report.training_intervals+' 筆':'　校準樣本不足')
+    +(report.pending_rollouts?'　回填中，還有 '+report.pending_rollouts+' 個紀錄檔':'')
+    +(report.missing_rollouts?'　缺少 '+report.missing_rollouts+' 個紀錄檔':'')
+    +(report.warnings.includes('tier_logs_unavailable')?'　無速度紀錄':''));
+  const children=new Map();
+  for(const r of w.sessions)if(!r.family){
+    if(!children.has(r.root))children.set(r.root,[]);
+    children.get(r.root).push(r);
+  }
+  function add(r){
+    const total=r.family||r.own, tr=node($('shares'),'tr','',r.family?'':'agent');
+    const left=node(tr,'td'), kids=children.get(r.session)||[], open=groups.has(r.session);
+    const label=node(left,kids.length?'button':'span',(kids.length?(open?'▾ ':'▸ '):r.family?'':'↳ ')+r.name,'label');
+    label.title=r.session;
+    if(kids.length){
+      label.setAttribute('aria-expanded',String(open));
+      label.onclick=()=>{open?groups.delete(r.session):groups.add(r.session);drawShares()};
+      node(left,'small',kids.length+' 個子代理');
+    }
+    node(tr,'td',pp(r.own.estimated_pp));
+    node(tr,'td',r.family?pp(total.estimated_pp):'—');
+    for(const k of ['tokens','cached_input','fresh_input','output'])node(tr,'td',total[k].toLocaleString('en-US'));
+    if(open)for(const child of kids)add(child);
+  }
+  for(const r of w.sessions.filter(x=>x.family).sort((a,b)=>b.family.estimated_pp-a.family.estimated_pp))add(r);
+}
+Array.from($('periods').children).forEach((b,i)=>b.onclick=()=>{
+  period=i;for(const btn of $('periods').children)btn.setAttribute('aria-pressed',String(btn===b));drawShares()
+});
+async function loadShares(){
+  try{
+    const res=await fetch('/attribution',{cache:'no-store',signal:AbortSignal.timeout(9000)});
+    if(res.status===200){report=await res.json();drawShares();return}
+    put('accountDrop',res.status===202?'正在整理本機用量紀錄…':'暫時無法讀取分攤資料');
+  }catch{put('accountDrop','暫時無法讀取分攤資料')}
+  report=null;$('shares').replaceChildren();
+}
+setInterval(()=>{if(!document.hidden)loadShares()},15000);loadShares();
 function row(r,depth){
   const tr=node($('rows'),'tr','',depth?'item agent':'item'), cell=()=>node(tr,'td');
   const left=cell();left.style.paddingLeft=(21+Math.min(5,depth)*18)+'px';
@@ -166,7 +220,7 @@ async function update(){
   }finally{busy=false}
 }
 for(const b of $('tabs').children)b.onclick=()=>{mode=b.dataset.mode;for(const t of $('tabs').children)t.setAttribute('aria-pressed',String(t===b));render()};
-$('query').oninput=render;$('reload').onclick=update;
+$('query').oninput=render;$('reload').onclick=()=>{update();loadShares()};
 setInterval(()=>{if(!document.hidden)update()},3000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)update()});update();
 </script></body></html>
