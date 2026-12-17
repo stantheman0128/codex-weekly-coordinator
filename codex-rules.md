@@ -10,8 +10,12 @@ If the service is offline, run the following in PowerShell and retry:
   for the prior window. In PowerShell use
   `Invoke-RestMethod "http://127.0.0.1:48761/usage/self?session=$env:CODEX_THREAD_ID"`.
   Report `own` for this thread and `family` including all indexed descendants once.
-  Give tokens, `estimated_pp` for observed drops, and separately `provisional_pp`
-  for pending tokens since the last change. Both pp values are estimates.
+  In all Weekly reports, display usage as a % of the full weekly quota.
+  Append % directly to numeric values without rescaling (0.009613 → 0.009613%).
+  Never use pp, percentage points, 百分點 or raw field names as display units.
+  Give tokens and label `estimated_pp` as estimated usage from observed changes.
+  Show `provisional_pp` separately as provisional usage for pending tokens.
+  Preserve up to six decimals for small values. Show null as unknown.
   Check the window, sample time, warnings and pending rollouts. On HTTP 202
   retry after 5 seconds for up to 90 seconds. Missing ID, stale or unavailable
   estimates are unknown. Never use them for admission or change an allowance.

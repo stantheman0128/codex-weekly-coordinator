@@ -60,13 +60,13 @@ Invoke-RestMethod "http://127.0.0.1:48761/usage/self?session=$env:CODEX_THREAD_I
 
 Append `&period=previous` for the prior observed window. The session ID selects a thread on this trusted local machine. It does not authenticate the caller. The endpoint checks the shared quota snapshot and returns the last indexed report. On HTTP 202 retry after five seconds for up to 90 seconds. A missing record is unknown. HTTP 404 means prior data is unavailable and 503 indicates a service or account problem.
 
-Compare `own` with `family` (this thread plus all indexed descendants, even when querying a child). Never add these totals together. `estimated_pp` covers attributed account changes. `provisional_pp` scores `pending_tokens` after the latest change or gap and may be revised or discarded. Both are estimates in percentage points and return null before calibration. After downtime, matching local quota records can refine an already confirmed reset boundary for reporting only. Check `recovered_samples`, the sample time and any warnings.
+Compare `own` with `family` (this thread plus all indexed descendants, even when querying a child). Never add these totals together. `estimated_pp` covers attributed account changes. `provisional_pp` scores `pending_tokens` after the latest change or gap and may be revised or discarded. Display both estimates separately as percentages of the full weekly quota. Append `%` directly (0.009613 becomes 0.009613%). Both return null before calibration. After downtime, matching local quota records can refine an already confirmed reset boundary for reporting only. Check `recovered_samples`, the sample time and any warnings.
 
 ### Service health
 
 The Windows starter launches a supervisor. [GET /health](http://127.0.0.1:48761/health) reports worker health, provider readiness and index readiness separately. The supervisor probes its own child every ten seconds with a five-second timeout. It replaces that child after six consecutive failed checks or an abnormal exit, with retries spaced up to a minute apart. Sign-in errors alone do not trigger a restart. To stop intentionally, stop the matching supervisor first, then its server. Existing standalone processes need a one-time restart via the starter to enable supervision.
 
-### Per-session weekly percentage points
+### Weekly usage by session (%)
 
 Open [Weekly estimates](http://127.0.0.1:48761/live#attribution) or read [GET /attribution](http://127.0.0.1:48761/attribution). HTTP 202 means the first report is being built. The dashboard shows the current and previous observed windows, capped at 14 days. The API lists them oldest first. Check the displayed sampling time, `pending_rollouts`, and `warnings` before using a report. Estimates can change as more records arrive.
 
