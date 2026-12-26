@@ -2,19 +2,24 @@ import json
 import os
 import unittest
 import sqlite3
+import tempfile
 import threading
 from contextlib import closing
 from datetime import datetime, timezone
+from pathlib import Path
 
 from attribution import index_file, schema, segments, summarize, report
 from test_resets import ResetFixture
 from session_runtime import transcript
 
 
-class AttributionTest(ResetFixture):
+class AttributionUnitTest(unittest.TestCase):
+    def temporary_home(self):
+        return Path(self.enterContext(tempfile.TemporaryDirectory()))
+
     @unittest.skipUnless(os.name == 'nt', 'Windows extended paths')
     def test_extended_windows_paths_stay_inside_sessions(self):
-        home = self.path.parent.resolve()
+        home = self.temporary_home().resolve()
         root = home/'sessions'
         root.mkdir()
         extended = '\\\\?\\' + str(root/'example.jsonl')
@@ -22,7 +27,7 @@ class AttributionTest(ResetFixture):
         self.assertIsNone(transcript(home, '\\\\?\\' + str(home/'other.jsonl')))
 
     def test_budgeted_scan_resumes_without_duplicates(self):
-        path = self.path.parent/'rollout.jsonl'
+        path = self.temporary_home()/'rollout.jsonl'
         path.write_text(''.join(json.dumps(dict(timestamp='2026-12-15T06:30:00Z',type='token_usage_record',
             payload=dict(thread_id='me',turn_id='t',response_id=str(j),usage=dict(input_tokens=3,output_tokens=9))))
             +'\n' for j in range(3)))
@@ -63,7 +68,7 @@ class AttributionTest(ResetFixture):
         self.assertEqual([v['sessions'][0]['own']['tokens'] for v in w], [6, 15])
 
     def test_resume_partial_line_and_account_scoping(self):
-        path = self.path.parent/'rollout.jsonl'
+        path = self.temporary_home()/'rollout.jsonl'
         def record(sid, rid):
             return json.dumps(dict(timestamp='2026-12-15T06:30:00Z', type='token_usage_record',
                                    payload=dict(thread_id=sid, response_id=rid, turn_id='turn', model='test',
@@ -82,6 +87,8 @@ class AttributionTest(ResetFixture):
             self.assertEqual(scan(),2)
             self.assertEqual(db.execute('select sum(fresh+cached+output) from responses').fetchone()[0],240)
 
+
+class AttributionTest(ResetFixture):
     def test_http_account_change_invalidates_report(self):
         self.ok('/usage')
         obj = self.monitor.attribution

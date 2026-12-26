@@ -1,5 +1,6 @@
 import sqlite3
 import subprocess
+import unittest
 from contextlib import closing
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -40,11 +41,17 @@ class SelfUsageTest(ResetFixture):
         self.assertEqual(self.request(route+"&period=previous")[0], 404)
         self.assertEqual(self.request(route+"&period=invalid")[0], 400)
         self.assertEqual(self.request("/usage/self?session=bad")[0], 400)
-        self.monitor.attribution.data["reset_cursor"] = 1
-        self.assertEqual(self.request(route)[0], 202)
-        self.monitor.attribution.generation = None
-        self.assertEqual(self.request(route)[0], 202)
+        index = self.monitor.attribution
+        with patch.dict(index.data, reset_cursor=1):
+            self.assertEqual(self.request(route), (202, {"status": "refreshing"}))
+        with patch.dict(index.data, sampled_at="2000-01-01T00:00:00Z"):
+            self.assertEqual(self.request(route), (202, {"status": "refreshing"}))
+        self.assertEqual(self.request(route)[0], 200)
+        index.generation = None
+        self.assertEqual(self.request(route), (202, {"status": "indexing"}))
 
+
+class SelfUsageUnitTest(unittest.TestCase):
     def test_gap_only_at_confirmed_reset(self):
         with closing(sqlite3.connect(":memory:")) as db:
             schema(db)
