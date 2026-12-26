@@ -242,15 +242,20 @@ def fit(blocks):
     if not keys:
         return None
     scale = {k: median(c[k]/pp for pp, c in blocks if c[k]) for k in keys}
-    xs = {k: [min(6, c[k]/pp/scale[k]) for pp, c in blocks] for k in keys}
+    columns = []
+    for k in keys:
+        col = [min(6, c[k]/pp/scale[k]) for pp, c in blocks]
+        norm = sum(v*v for v in col)
+        ridge = 2 if isinstance(k, str) else 16
+        columns.append((k, col, norm, norm+ridge))
     residual = [1.] * len(blocks)
     coef = Counter()
     for _ in range(40):
-        for k, col in xs.items():
-            ridge = 2 if isinstance(k, str) else 16
-            norm = sum(v*v for v in col)
-            new = max(0, (sum(v*r for v, r in zip(col, residual))+norm*coef[k])/(norm+ridge))
-            residual = [r+(coef[k]-new)*v for v, r in zip(col, residual)]
+        for k, col, norm, denominator in columns:
+            old = coef[k]
+            new = max(0, (sum(v*r for v, r in zip(col, residual))+norm*old)/denominator)
+            delta = old-new
+            residual = [r+delta*v for v, r in zip(col, residual)]
             coef[k] = new
     return {k: coef[k]/scale[k] for k in keys}
 
